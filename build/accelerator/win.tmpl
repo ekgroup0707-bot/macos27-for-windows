@@ -1,0 +1,2348 @@
+/*
+ * Rootstock accelerator, on Windows
+ *
+ * The same as rootstock-all.c, with the Windows Hypervisor Platform in KVM's
+ * place: an arm64 guest on an x86-64 host, whose code the monitor translates
+ * inside a virtual machine. Whatever needs neither Linux nor KVM is as there,
+ * word for word, and is to stay so.
+ *
+ * What is different here:
+ *  - an access to a device comes out in front of its instruction, which this
+ *    side reads and ends: mov.h;
+ *  - Windows counts memory as used once it is committed. So the monitor's own
+ *    is given 2 MiB at a time, when a vCPU first comes there: low_need();
+ *  - no CPU of AMD's has a TSC deadline timer, and the platform makes none. The
+ *    monitor is told the rate of the APIC's older timer: apic_hz;
+ *  - a machine cannot be saved, and its counter goes on while it is stopped.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include <windows.h>
+#include <winioctl.h>
+#include <winhvplatform.h>
+#include <cpuid.h>
+/* windef.h has it as an empty word, and an ARM register bears that name. */
+#undef far
+
+#include "qemu/cutils.h"
+#include "qemu/datadir.h"
+#include "qemu/error-report.h"
+#include "qemu/guest-random.h"
+#include "qemu/main-loop.h"
+#include "qemu/module.h"
+#include "qemu/timer.h"
+#include "qemu/units.h"
+#include "qemu/uuid.h"
+#include "qapi/error.h"
+#include "qapi/qapi-type-infos-common.h"
+#include "qapi/visitor.h"
+#include "accel/accel-cpu-ops.h"
+#include "accel/accel-ops.h"
+#include "cpu.h"
+#include "internals.h"
+#include "gdbstub/enums.h"
+#include "hw/core/boards.h"
+#include "hw/core/sysbus.h"
+#include "hw/intc/arm_gic_common.h"
+#include "hw/intc/arm_gicv2m.h"
+#include "migration/blocker.h"
+#include "system/accel-blocker.h"
+#include "system/address-spaces.h"
+#include "system/cpus.h"
+#include "system/memory.h"
+#include "system/rootstock.h"
+#include "system/runstate.h"
+#include "system/system.h"
+#include "ahead-room.h"
+#include "lines.h"
+#include "log-later.h"
+#include "monitor_abi.h"
+#include "mov.h"
+#include "probe.h"
+#include "whole.h"
+
+/* The monitor's own memory, at guest-physical 0: rootstock-all.c */
+#define LOW_SIZE        0xfe000000ULL
+#define AHEADS          (64 * KiB)      /* asks to read ahead that can wait */
+#define AT_TABLES       0x1000ULL       /* the first page tables */
+#define TABLES_SIZE     0x6000ULL
+#define AT_BOOT         0x8000ULL
+#define AT_SHARED       0xc000ULL
+#define AT_IMAGE        0x100000ULL
+#define AT_HEAP         0x1000000ULL
+
+QEMU_BUILD_BUG_ON(AT_TABLES + TABLES_SIZE > AT_BOOT);
+QEMU_BUILD_BUG_ON(AT_BOOT + sizeof(MonitorBoot) > AT_SHARED);
+QEMU_BUILD_BUG_ON(AT_SHARED + sizeof(MonitorShared) > AT_IMAGE);
+QEMU_BUILD_BUG_ON(LOW_SIZE > MONITOR_LOW_END);
+
+#define LOW_BLOCK       (2 * MiB)
+#define LOW_BLOCKS      (LOW_SIZE / LOW_BLOCK)
+
+/*
+ * ARM physical 0 is at 1 << this. It is what Rootstock's own tests have on
+ * Windows, and leaves room on each CPU that has the rest of what is needed.
+ */
+#define LOW_BIT         38
+
+#define PTE_P   (1ULL << 0)
+#define PTE_W   (1ULL << 1)
+#define PTE_PS  (1ULL << 7)
+
+/* The functions of WinHvPlatform.dll, which is there with the feature alone */
+#define PLATFORM(F) \
+    F(WHvGetCapability) \
+    F(WHvCreatePartition) \
+    F(WHvSetupPartition) \
+    F(WHvDeletePartition) \
+    F(WHvSetPartitionProperty) \
+    F(WHvMapGpaRange) \
+    F(WHvUnmapGpaRange) \
+    F(WHvTranslateGva) \
+    F(WHvCreateVirtualProcessor) \
+    F(WHvDeleteVirtualProcessor) \
+    F(WHvRunVirtualProcessor) \
+    F(WHvCancelRunVirtualProcessor) \
+    F(WHvGetVirtualProcessorRegisters) \
+    F(WHvSetVirtualProcessorRegisters) \
+    F(WHvRequestInterrupt)
+
+static struct {
+#define F(name) typeof(name) *name;
+    PLATFORM(F)
+    F(WHvAdviseGpaRange)        /* may be missing */
+#undef F
+} whp;
+
+/* A piece of the guest's memory that the platform maps */
+typedef struct Slot {
+    uint64_t at;                /* guest-physical */
+    uint64_t size;              /* 0: the slot is free */
+    void *host;
+    bool plain;                 /* the monitor may be told of it: tell_plain */
+    bool ahead;                 /* its add is to come: rootstock_map_ahead */
+    bool changing;              /* the platform has it now: nobody may take it */
+    bool readonly;
+} Slot;
+
+/* A read of the translation file for the monitor */
+typedef struct Fetch {
+    uint64_t at, len;
+    enum { FETCH_NONE, FETCH_BEGINS, FETCH_BEGUN, FETCH_DONE, FETCH_FAILED }
+        state;
+    bool stale;                 /* the file was written there meanwhile */
+    int64_t when;               /* it was asked for or done; microseconds */
+    uint8_t *buffer;
+    OVERLAPPED io;
+} Fetch;
+
+/* What is wanted beyond that is wanted again soon, if it still is then. */
+#define FETCHES 128
+
+struct RootstockState {
+    AccelState parent_obj;
+
+    char *monitor;              /* the file, as the user gave it */
+    uint64_t x0;                /* of the first CPU, where the user gave it */
+    bool x0_set;
+    char *check;                /* only say whether this can run: tell_check */
+    WHV_PARTITION_HANDLE vm;
+    unsigned int low_bit;       /* ARM physical 0 is at 1 << this */
+    uint64_t tsc_hz, apic_hz;
+    WHV_X64_LOCAL_APIC_EMULATION_MODE apic_mode;
+
+    uint64_t low_used;          /* what the monitor was told to use of `low` */
+    uint8_t *low;               /* the monitor's memory */
+    QemuMutex low_lock;         /* while a block of it comes */
+    bool low_there[LOW_BLOCKS]; /* atomic */
+    unsigned int low_blocks, low_waits;
+    uint8_t *image;             /* its file, for each reset */
+    size_t image_size;
+    bool booted;                /* it has its MonitorBoot */
+
+    /* All vCPUs held out of the guest at once: vcpus_hold(). Under the BQL */
+    unsigned int held, held_told;
+    int64_t held_sum, held_longest;     /* nanoseconds */
+
+    struct OwnCPU *own;
+
+    SysBusDevice *gic;          /* it stands for the monitor's */
+    unsigned int spis;
+    MonitorEngine engine;
+    /* Slots change on any thread. The lock isn't held while they are mapped. */
+    QemuMutex slots_lock;
+    GArray *slots;              /* of Slot; the first is the monitor's memory */
+    GArray *del, *add;          /* of MemoryRegionSection: this transaction's */
+
+    char *store_path;           /* the translation file; NULL: store_place() */
+    uint64_t store_limit;       /* as the user gave it, or 0 */
+    HANDLE store;               /* NULL: none */
+    uint64_t store_size;
+    QemuMutex store_lock;       /* of the fields below */
+    QemuCond store_cond;
+    MonitorItem items[MONITOR_ITEMS]; /* the list that is done now */
+    /* What the monitor wants read ahead since the machine's last start */
+    QemuMutex ahead_lock;
+    QemuCond ahead_cond;
+    struct { uint64_t at, end; } aheads[AHEADS]; /* a ring, oldest first */
+    unsigned int ahead_first, n_aheads, aheads_lost;
+    unsigned int ahead_start;   /* counts the starts: older work is dropped */
+    uint64_t ahead_asked, ahead_read, ahead_limit;
+    bool store_full;            /* a write failed, and the user was told */
+    QemuSemaphore store_call;   /* for MONITOR_CALL_SAVE */
+    bool store_held;            /* no more lists: the machine stands */
+    bool writes;                /* the thread for lists is at one */
+    QemuMutex fetch_lock;       /* of these */
+    Fetch fetches[FETCHES];
+    bool fetch_failed;          /* and the user was told of it */
+    uint64_t reads_at_once, reads_later;        /* atomic, for the log */
+
+    /* Under the BQL, but for `park_over`, which vCPUs look at without it */
+    unsigned int parking;       /* vCPUs that are still on their way */
+    bool park_over;             /* they took too long: come back */
+    bool ended;                 /* the monitor has asked for the end */
+    bool refused;               /* as it can't run that system */
+    QemuCond park_cond;
+    uint32_t parks;             /* the last park's number; never 0 */
+    int64_t park_failed;        /* when a vCPU last was too late; ms, or 0 */
+
+    QemuMutex log_lock;         /* of the fields below */
+    uint64_t log_seen;
+    GString *log_line;          /* the line that has begun */
+};
+
+OBJECT_DECLARE_SIMPLE_TYPE(RootstockState, ROOTSTOCK_ACCEL)
+
+struct AccelCPUState {
+    bool made;                  /* the platform has it */
+    bool ran;                   /* and it has been in the guest */
+    /* In the call MONITOR_CALL_PARKED, from which only release() lets it on */
+    bool parked;
+    WHV_RUN_VP_EXIT_CONTEXT exit;
+    /* The access that was made again, and how often: again() */
+    uint64_t again_at, again_rip;
+    unsigned int agains;
+    int64_t again_when;         /* microseconds */
+};
+
+@@TYPE OwnCPU@@
+
+bool rootstock_allowed;
+static RootstockState *rs;
+
+static uint64_t monitor_heap_end(uint64_t size);
+static void own_hold(void);
+static void own_release(void);
+static void finish_log(void);
+
+@@shared@@
+
+@@rootstock_pa_bits@@
+
+/* A call of the platform's that fails only where it or this file is broken */
+static void must(HRESULT r, const char *what)
+{
+    if (FAILED(r)) {
+        error_report("rootstock: %s: 0x%08lx", what, (unsigned long)r);
+        exit(1);
+    }
+}
+
+/* What the last call of Windows' failed for, for a sentence */
+static char *windows_error(void)
+{
+    return g_win32_error_message(GetLastError());
+}
+
+/* ------------------------------------------------------------ memory --- */
+
+/*
+ * An interrupt for the monitor on this vCPU, which looks why there is one. It
+ * fails where the vCPU isn't made yet, or its APIC is off, as it is until the
+ * monitor has started. That does no harm: the monitor looks at everything once
+ * after it turned it on.
+ */
+static void call_monitor(unsigned int index)
+{
+    WHV_INTERRUPT_CONTROL what = {
+        .Type = WHvX64InterruptTypeFixed,
+        .DestinationMode = WHvX64InterruptDestinationModePhysical,
+        .TriggerMode = WHvX64InterruptTriggerModeEdge,
+        .Destination = index,
+        .Vector = MONITOR_VECTOR,
+    };
+
+    whp.WHvRequestInterrupt(rs->vm, &what, sizeof(what));
+}
+
+@@each_piece@@
+
+typedef struct Mapping {
+    uint8_t *host;              /* NULL: unmap */
+    bool readonly;
+    bool plain;                 /* a device's memory that acts as RAM does */
+} Mapping;
+
+/*
+ * Has the platform bring memory in now. Without it each first touch of 4 KiB is
+ * an exit of 10 to 20 microseconds. It is an advice: nothing depends on it.
+ */
+static void bring_in(uint64_t at, uint64_t size)
+{
+    WHV_MEMORY_RANGE_ENTRY range = { .GuestAddress = at, .SizeInBytes = size };
+    WHV_ADVISE_GPA_RANGE_POPULATE how = {
+        .AccessType = WHvMemoryAccessWrite,
+    };
+
+    if (whp.WHvAdviseGpaRange) {
+        whp.WHvAdviseGpaRange(rs->vm, &range, 1, WHvAdviseGpaRangeCodePopulate,
+                              &how, sizeof(how));
+    }
+}
+
+/*
+ * The monitor's memory from @at on is there for @len bytes behind this. If
+ * Windows has none left the machine stands still until it has: the monitor
+ * can't do without.
+ */
+static void low_need(uint64_t at, uint64_t len)
+{
+    for (uint64_t i = at / LOW_BLOCK; len && i <= (at + len - 1) / LOW_BLOCK;
+         i++) {
+        uint8_t *block = rs->low + i * LOW_BLOCK;
+        unsigned int tries = 0;
+
+        if (qatomic_load_acquire(&rs->low_there[i])) {
+            continue;
+        }
+        QEMU_LOCK_GUARD(&rs->low_lock);
+        if (rs->low_there[i]) {
+            continue;
+        }
+        while (!VirtualAlloc(block, LOW_BLOCK, MEM_COMMIT, PAGE_READWRITE)) {
+            if (tries++ % 100 == 0) {
+                g_autofree char *why = windows_error();
+
+                warn_report("rootstock: Windows has no memory left for the "
+                            "translator (%s). The VM waits for some: close "
+                            "other programs", why);
+            }
+            rs->low_waits++;
+            g_usleep(100 * 1000);
+        }
+        must(whp.WHvMapGpaRange(rs->vm, block, i * LOW_BLOCK, LOW_BLOCK,
+                                WHvMapGpaRangeFlagRead |
+                                WHvMapGpaRangeFlagWrite |
+                                WHvMapGpaRangeFlagExecute),
+             "mapping the monitor's memory");
+        bring_in(i * LOW_BLOCK, LOW_BLOCK);
+        rs->low_blocks++;
+        qatomic_store_release(&rs->low_there[i], true);
+    }
+}
+
+@@find_slot@@
+
+/*
+ * Whether the guest has memory at @at for such an access, so that the platform
+ * came out only because the memory came or went in that moment.
+ */
+static bool slot_has(uint64_t at, bool write)
+{
+    QEMU_LOCK_GUARD(&rs->slots_lock);
+    for (unsigned int n = 0; n < rs->slots->len; n++) {
+        Slot *s = &g_array_index(rs->slots, Slot, n);
+
+        if (s->size && !s->changing && at >= s->at && at - s->at < s->size) {
+            return !(write && s->readonly);
+        }
+    }
+    return false;
+}
+
+/* Gives @slot to the platform and to the book of slots. */
+static HRESULT make_slot(Slot slot)
+{
+    WHV_MAP_GPA_RANGE_FLAGS flags = WHvMapGpaRangeFlagRead |
+                                    WHvMapGpaRangeFlagExecute;
+    Slot taken = { .changing = true };
+    unsigned int n;
+    HRESULT r;
+
+    if (!slot.readonly) {
+        flags |= WHvMapGpaRangeFlagWrite;
+    }
+    WITH_QEMU_LOCK_GUARD(&rs->slots_lock) {
+        for (n = 0; n < rs->slots->len; n++) {
+            Slot *s = &g_array_index(rs->slots, Slot, n);
+
+            if (s->size == 0 && !s->changing) {
+                *s = taken;
+                break;
+            }
+        }
+        if (n == rs->slots->len) {
+            g_array_append_val(rs->slots, taken);
+        }
+    }
+    r = whp.WHvMapGpaRange(rs->vm, slot.host, slot.at, slot.size, flags);
+    WITH_QEMU_LOCK_GUARD(&rs->slots_lock) {
+        g_array_index(rs->slots, Slot, n) = FAILED(r) ? (Slot) { } : slot;
+    }
+    return r;
+}
+
+/* Takes a slot of exactly this range away; false if there is none. */
+static bool drop_slot(uint64_t at, uint64_t size, bool ahead)
+{
+    unsigned int n;
+
+    WITH_QEMU_LOCK_GUARD(&rs->slots_lock) {
+        Slot *s = find_slot(at, size);
+
+        if (!s || s->ahead != ahead) {
+            return false;
+        }
+        n = s - &g_array_index(rs->slots, Slot, 0);
+        *s = (Slot) { .changing = true };
+    }
+    must(whp.WHvUnmapGpaRange(rs->vm, at, size), "WHvUnmapGpaRange");
+    WITH_QEMU_LOCK_GUARD(&rs->slots_lock) {
+        g_array_index(rs->slots, Slot, n).changing = false;
+    }
+    return true;
+}
+
+/* Whether Windows has so much memory free that all of the RAM can come now */
+static bool has_room(uint64_t size)
+{
+    MEMORYSTATUSEX is = { .dwLength = sizeof(is) };
+
+    return GlobalMemoryStatusEx(&is) && is.ullAvailPhys > size + GiB;
+}
+
+static void map_piece(uint64_t at, uint64_t size, uint64_t from, void *opaque)
+{
+    Mapping *m = opaque;
+    Slot slot = { .at = at, .size = size, .plain = m->plain,
+                  .readonly = m->readonly };
+    uint8_t *ram = memory_region_get_ram_ptr(current_machine->ram);
+    HRESULT r;
+
+    if (!m->host) {
+        drop_slot(at, size, false);
+        return;
+    }
+    slot.host = m->host + from;
+    WITH_QEMU_LOCK_GUARD(&rs->slots_lock) {
+        Slot *s = find_slot(at, size);
+
+        if (s && s->ahead && s->host == slot.host) {
+            s->ahead = false;
+            return;
+        }
+    }
+    r = make_slot(slot);
+    if (FAILED(r)) {
+        error_report("rootstock: memory of 0x%" PRIx64 " bytes at 0x%" PRIx64
+                     ": 0x%08lx", size, at, (unsigned long)r);
+        exit(1);
+    }
+    if ((uint8_t *)slot.host >= ram &&
+        (uint8_t *)slot.host < ram + current_machine->ram_size &&
+        has_room(size)) {
+        bring_in(at, size);
+    }
+}
+
+@@is_one_slot@@
+
+bool rootstock_map_ahead(void *host, uint64_t arm, uint64_t size)
+{
+    return is_one_slot(arm, size) &&
+           SUCCEEDED(make_slot((Slot) { .at = arm, .size = size, .host = host,
+                                        .ahead = true }));
+}
+
+@@rootstock_unmap_ahead@@
+
+@@rootstock_unmap_before_del@@
+
+@@section_memory@@
+
+@@tell_plain@@
+
+@@rootstock_region_add@@
+
+@@rootstock_region_del@@
+
+@@any_plain@@
+
+/* Holds all vCPUs out of the guest, the monitor's own too. Under the BQL. */
+typedef struct Hold {
+    int64_t begin, out;         /* asked for; and the last one is out */
+} Hold;
+
+@@vcpus_hold@@
+
+@@name_memory@@
+
+@@vcpus_release@@
+
+@@rootstock_commit@@
+
+/* Which pages the guest wrote is not known: all count as written. */
+static void rootstock_log_sync(MemoryListener *listener,
+                               MemoryRegionSection *section)
+{
+    memory_region_set_dirty(section->mr, section->offset_within_region,
+                            int128_get64(section->size));
+}
+
+/*
+ * No eventfds: a write to a device's doorbell comes out of the guest, and the
+ * memory API sets its event then.
+ */
+static MemoryListener rootstock_listener = {
+    .name = "rootstock",
+    .priority = MEMORY_LISTENER_PRIORITY_ACCEL,
+    .region_add = rootstock_region_add,
+    .region_del = rootstock_region_del,
+    .commit = rootstock_commit,
+    .log_sync = rootstock_log_sync,
+};
+
+/* -------------------------------------------------------- interrupts --- */
+
+@@rootstock_set_gic@@
+
+@@rootstock_msi_spi@@
+
+@@rootstock_set_engine@@
+
+@@rootstock_add_engine_key@@
+
+/* Has a vCPU's monitor look at the lines. */
+static void tell_of_lines(void)
+{
+    call_monitor(qatomic_read(&shared()->irq_cpu));
+}
+
+@@rootstock_set_spi@@
+
+@@rootstock_pulse_spi@@
+
+/* -------------------------------------------------- translation file --- */
+
+/*
+ * The monitor keeps translated code in a file of its own, one for each VM. The
+ * file has its length from the start, and is sparse. The monitor says which
+ * bytes go where, which it needs no more, and which it wants to read. This side
+ * does that and never looks into the file. Whatever goes wrong with it costs
+ * the guest time only.
+ *
+ * The lists of what is to be written a thread does. A read begins on the vCPU's
+ * own thread: Windows ends it at once where its cache has the bytes. Else the
+ * vCPU goes on, asks again later, and takes them from the read's buffer then.
+ */
+
+/* A read's or a write's place in the file */
+static void set_place(OVERLAPPED *io, uint64_t at)
+{
+    io->Offset = (DWORD)at;
+    io->OffsetHigh = at >> 32;
+}
+
+/* Waits for what was begun; true if it was all of @len bytes. */
+static bool io_ends(BOOL begun, OVERLAPPED *io, DWORD len)
+{
+    DWORD n = 0;
+
+    if (!begun && GetLastError() != ERROR_IO_PENDING) {
+        return false;
+    }
+    return GetOverlappedResult(rs->store, io, &n, TRUE) && n == len;
+}
+
+static bool store_write(HANDLE event, const uint8_t *p, uint64_t len,
+                        uint64_t to)
+{
+    while (len) {
+        OVERLAPPED io = { .hEvent = event };
+        DWORD n = MIN(len, 16 * MiB);
+
+        set_place(&io, to);
+        if (!io_ends(WriteFile(rs->store, p, n, NULL, &io), &io, n)) {
+            return false;
+        }
+        p += n;
+        to += n;
+        len -= n;
+    }
+    return true;
+}
+
+/* Gives the room of a part of the file back to the disk: it reads as zeros. */
+static bool store_punch(HANDLE event, uint64_t at, uint64_t len)
+{
+    OVERLAPPED io = { .hEvent = event };
+    FILE_ZERO_DATA_INFORMATION zero;
+
+    zero.FileOffset.QuadPart = at;
+    zero.BeyondFinalZero.QuadPart = at + len;
+    return io_ends(DeviceIoControl(rs->store, FSCTL_SET_ZERO_DATA, &zero,
+                                   sizeof(zero), NULL, 0, NULL, &io),
+                   &io, 0);
+}
+
+/* Where the next data of the file is from @at on, before @end. False: none */
+static bool store_data(HANDLE event, uint64_t at, uint64_t end, uint64_t *from,
+                       uint64_t *to)
+{
+    OVERLAPPED io = { .hEvent = event };
+    FILE_ALLOCATED_RANGE_BUFFER ask, is;
+    DWORD n = 0;
+    BOOL ok;
+
+    ask.FileOffset.QuadPart = at;
+    ask.Length.QuadPart = end - at;
+    ok = DeviceIoControl(rs->store, FSCTL_QUERY_ALLOCATED_RANGES, &ask,
+                         sizeof(ask), &is, sizeof(is), NULL, &io);
+    if (!ok && GetLastError() != ERROR_IO_PENDING &&
+        GetLastError() != ERROR_MORE_DATA) {
+        return false;
+    }
+    ok = GetOverlappedResult(rs->store, &io, &n, TRUE);
+    if ((!ok && GetLastError() != ERROR_MORE_DATA) || n < sizeof(is)) {
+        return false;
+    }
+    *from = MAX(at, (uint64_t)is.FileOffset.QuadPart);
+    *to = MIN(end, (uint64_t)is.FileOffset.QuadPart + is.Length.QuadPart);
+    return *from < *to;
+}
+
+/*
+ * The most that a start brings into the host's memory. How much of the guest's
+ * RAM is there already isn't known, so all of it counts as still to come.
+ */
+static uint64_t ahead_limit(void)
+{
+    MEMORYSTATUSEX is = { .dwLength = sizeof(is) };
+
+    if (!GlobalMemoryStatusEx(&is)) {
+        return AHEAD_LEAST;
+    }
+    return ahead_room(is.ullAvailPhys, is.ullTotalPhys,
+                      current_machine->ram_size, 0);
+}
+
+/*
+ * Reads [@at, @end) of the file into Windows' cache, but no holes, and as far as
+ * the limit goes: what comes behind it is read when it is wanted.
+ */
+static void read_ahead(HANDLE event, uint8_t *buffer, uint64_t at, uint64_t end,
+                       unsigned int start)
+{
+    uint64_t from, to;
+
+    while (at < end && store_data(event, at, end, &from, &to)) {
+        for (at = from; at < to; ) {
+            OVERLAPPED io = { .hEvent = event };
+            DWORD n = MIN(to - at, 128 * KiB);
+
+            WITH_QEMU_LOCK_GUARD(&rs->ahead_lock) {
+                if (rs->ahead_start != start ||
+                    rs->ahead_read >= rs->ahead_limit) {
+                    return;
+                }
+                rs->ahead_read += n;
+            }
+            set_place(&io, at);
+            if (!io_ends(ReadFile(rs->store, buffer, n, NULL, &io), &io, n)) {
+                return;
+            }
+            at += n;
+        }
+    }
+}
+
+/* Behind all else that wants the disk: nobody waits for this. */
+static void *ahead_thread(void *arg)
+{
+    HANDLE event = CreateEvent(NULL, TRUE, FALSE, NULL);
+    uint8_t *buffer = g_malloc(128 * KiB);
+
+    SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+    qemu_mutex_lock(&rs->ahead_lock);
+    for (;;) {
+        uint64_t at, end;
+        unsigned int start;
+
+        while (!rs->n_aheads) {
+            qemu_cond_wait(&rs->ahead_cond, &rs->ahead_lock);
+        }
+        at = rs->aheads[rs->ahead_first].at;
+        end = rs->aheads[rs->ahead_first].end;
+        start = rs->ahead_start;
+        rs->ahead_first = (rs->ahead_first + 1) % AHEADS;
+        rs->n_aheads--;
+        qemu_mutex_unlock(&rs->ahead_lock);
+        read_ahead(event, buffer, at, end, start);
+        qemu_mutex_lock(&rs->ahead_lock);
+    }
+    return NULL;
+}
+
+@@store_will_need@@
+
+/* For the end of the log and for a reset, which drops what is left to do */
+static void tell_ahead(void)
+{
+    QEMU_LOCK_GUARD(&rs->ahead_lock);
+    if (rs->ahead_asked) {
+        info_report("rootstock: the monitor asked for %" PRIu64 " MiB of the "
+                    "translation file ahead: %" PRIu64 " MiB were read, of %"
+                    PRIu64 " MiB at most; %u asks were too many, %u are left",
+                    rs->ahead_asked / MiB, rs->ahead_read / MiB,
+                    rs->ahead_limit / MiB, rs->aheads_lost, rs->n_aheads);
+    }
+    rs->ahead_start++;
+    rs->n_aheads = rs->aheads_lost = 0;
+    rs->ahead_asked = rs->ahead_read = 0;
+}
+
+@@monitors_own@@
+
+/* False: it was not done */
+static bool item_do(HANDLE event, const MonitorItem *item)
+{
+    bool good = true;
+
+    if ((item->to | item->len) % 4096 || item->to > rs->store_size ||
+        item->len > rs->store_size - item->to ||
+        item->what < MONITOR_DO_WRITE || item->what > MONITOR_DO_READ_AHEAD ||
+        (item->what == MONITOR_DO_WRITE && !monitors_own(item))) {
+        warn_report("rootstock: the monitor asked for %u with 0x%" PRIx64
+                    " bytes at 0x%" PRIx64 " for 0x%" PRIx64 " of the "
+                    "translation file", item->what, item->len, item->at,
+                    item->to);
+        return false;
+    }
+    if (!item->len) {
+        return true;
+    }
+    switch (item->what) {
+    case MONITOR_DO_WRITE:
+        low_need(item->at, item->len);
+        good = store_write(event, rs->low + item->at, item->len, item->to);
+        break;
+    case MONITOR_DO_GIVE_BACK:
+        good = store_punch(event, item->to, item->len);
+        break;
+    case MONITOR_DO_READ_AHEAD:
+        store_will_need(item->to, item->to + item->len);
+        break;
+    }
+    if (!good && !rs->store_full) {
+        g_autofree char *why = windows_error();
+
+        rs->store_full = true;
+        warn_report("rootstock: the translation file '%s' could not %s: %s "
+                    "What is translated is partly translated again at the "
+                    "next start", rs->store_path,
+                    item->what == MONITOR_DO_WRITE ? "be written" :
+                    "give room back", why);
+    }
+    return good;
+}
+
+@@store_broken@@
+
+@@list_waits@@
+
+/* Not one that is still under way: Windows writes to its buffer. */
+static void drop_fetch(Fetch *f)
+{
+    g_free(f->buffer);
+    f->buffer = NULL;
+    f->state = FETCH_NONE;
+}
+
+@@fetch_is_over@@
+
+@@forget_fetches@@
+
+static void *list_thread(void *arg)
+{
+    HANDLE event = CreateEvent(NULL, TRUE, FALSE, NULL);
+
+    for (;;) {
+        qemu_sem_wait(&rs->store_call);
+        QEMU_LOCK_GUARD(&rs->store_lock);
+        while (list_waits()) {
+            MonitorShared *s = shared();
+            uint64_t at = qatomic_read(&s->save_at);
+            uint64_t n = qatomic_read(&s->save_len);
+            uint64_t given = qatomic_read(&s->given);
+            MonitorItem *list = (MonitorItem *)(rs->low + at);
+
+            if (given != s->saved + 1) {
+                store_broken("count of lists", given);
+                break;
+            }
+            if (at < AT_HEAP || at > rs->low_used || at % 8 || !n ||
+                n > MONITOR_ITEMS || n * sizeof(*list) > rs->low_used - at) {
+                store_broken("list", at);
+                break;
+            }
+            low_need(at, n * sizeof(*list));
+            memcpy(rs->items, list, n * sizeof(*list));
+            rs->writes = true;
+            qemu_mutex_unlock(&rs->store_lock);
+            for (unsigned int i = 0; i < n; i++) {
+                bool good = item_do(event, &rs->items[i]);
+
+                forget_fetches(&rs->items[i]);
+                qatomic_set(&list[i].done, good ? 1 : 2);
+            }
+            qemu_mutex_lock(&rs->store_lock);
+            rs->writes = false;
+            qatomic_store_release(&s->saved, given);
+        }
+        qemu_cond_broadcast(&rs->store_cond);
+    }
+    return NULL;
+}
+
+@@read_can_be@@
+
+/* Under fetch_lock: a read that Windows has ended is done, or has failed. */
+static void end_fetch(Fetch *f)
+{
+    DWORD n = 0;
+    bool good = GetOverlappedResult(rs->store, &f->io, &n, FALSE) &&
+                n == f->len;
+
+    f->when = g_get_monotonic_time();
+    f->state = good ? FETCH_DONE : FETCH_FAILED;
+    if (f->stale) {
+        drop_fetch(f);
+    } else if (!good && !qatomic_xchg(&rs->fetch_failed, true)) {
+        warn_report("rootstock: the translation file '%s' could not be read. "
+                    "What is missing is translated again", rs->store_path);
+    }
+}
+
+/* Under fetch_lock. What it had: 1, 2 or 3 as in read_one() */
+static uint32_t take_fetch(Fetch *f, const MonitorItem *item)
+{
+    bool good = f->state == FETCH_DONE;
+
+    if (!fetch_is_over(f)) {
+        return 3;
+    }
+    if (good) {
+        memcpy(rs->low + item->at, f->buffer, item->len);
+    }
+    drop_fetch(f);
+    return good ? 1 : 2;
+}
+
+/* 1: it is there. 2: it never will be. 3: the monitor may ask again. */
+static uint32_t read_one(const MonitorItem *item)
+{
+    Fetch *place = NULL;
+    HANDLE event;
+    BOOL begun;
+    DWORD why;
+
+    if (!read_can_be(item)) {
+        return 2;
+    }
+    low_need(item->at, item->len);
+
+    QEMU_LOCK_GUARD(&rs->fetch_lock);
+    for (unsigned int i = 0; i < FETCHES; i++) {
+        Fetch *f = &rs->fetches[i];
+
+        if (f->state == FETCH_BEGUN && HasOverlappedIoCompleted(&f->io)) {
+            end_fetch(f);
+        }
+        if (f->state != FETCH_NONE && f->at == item->to &&
+            f->len == item->len) {
+            return take_fetch(f, item);
+        }
+        /* A free one, or else what has waited longest to be taken */
+        if (f->state == FETCH_NONE) {
+            place = place && place->state == FETCH_NONE ? place : f;
+        } else if (fetch_is_over(f) &&
+                   (!place || (place->state != FETCH_NONE &&
+                               f->when < place->when))) {
+            place = f;
+        }
+    }
+    if (!place) {
+        return 3;
+    }
+    drop_fetch(place);
+    event = place->io.hEvent ?: CreateEvent(NULL, TRUE, FALSE, NULL);
+    *place = (Fetch) {
+        .at = item->to,
+        .len = item->len,
+        .state = FETCH_BEGINS,
+        .when = g_get_monotonic_time(),
+        .buffer = g_malloc(item->len),
+        .io = { .hEvent = event },
+    };
+    set_place(&place->io, item->to);
+
+    /* It copies what is in the cache: the others needn't wait for that. */
+    qemu_mutex_unlock(&rs->fetch_lock);
+    begun = ReadFile(rs->store, place->buffer, item->len, NULL, &place->io);
+    why = begun ? ERROR_IO_PENDING : GetLastError();
+    qemu_mutex_lock(&rs->fetch_lock);
+
+    if (why != ERROR_IO_PENDING) {
+        place->state = FETCH_FAILED;
+        return take_fetch(place, item);
+    }
+    place->state = FETCH_BEGUN;
+    if (!HasOverlappedIoCompleted(&place->io)) {
+        qatomic_inc(&rs->reads_later);
+        return 3;
+    }
+    qatomic_inc(&rs->reads_at_once);
+    end_fetch(place);
+    /* NONE: the file was written there meanwhile */
+    return place->state == FETCH_NONE ? 3 : take_fetch(place, item);
+}
+
+/*
+ * A vCPU's call: the reads in the @count places from @place on. The places are
+ * the monitor's again as soon as `done` says so.
+ */
+static void reads_now(uint32_t place, uint32_t count)
+{
+    uint64_t at = qatomic_load_acquire(&shared()->reads_at);
+    MonitorItem *items;
+
+    if (!rs->store || at < AT_HEAP || at % 8 ||
+        at > rs->low_used - MONITOR_ITEMS * sizeof(*items)) {
+        store_broken("place of reads", at);
+        return;
+    }
+    if (!count || count > MONITOR_ITEMS || place > MONITOR_ITEMS - count) {
+        store_broken("call for reads", (uint64_t)count << 16 | place);
+        return;
+    }
+    low_need(at, MONITOR_ITEMS * sizeof(*items));
+    items = (MonitorItem *)(rs->low + at) + place;
+    for (uint32_t i = 0; i < count; i++) {
+        const MonitorItem item = items[i];
+
+        if (item.what != MONITOR_DO_READ) {
+            store_broken("read that it calls for", item.what);
+            return;
+        }
+        qatomic_store_release(&items[i].done, read_one(&item));
+    }
+}
+
+/*
+ * No vCPU is in the guest, so none is at a read. Finishes the list that was
+ * given. False: that took longer than @ms.
+ */
+static bool store_hold(int ms)
+{
+    int64_t end = g_get_monotonic_time() / 1000 + ms;
+
+    QEMU_LOCK_GUARD(&rs->store_lock);
+    /* The vCPU may have been stopped before it could make the call. */
+    qemu_sem_post(&rs->store_call);
+    while (rs->writes || list_waits()) {
+        int64_t left = end - g_get_monotonic_time() / 1000;
+
+        if (left <= 0) {
+            return false;
+        }
+        qemu_cond_timedwait(&rs->store_cond, &rs->store_lock, left);
+    }
+    qatomic_set(&rs->store_held, true);
+    return true;
+}
+
+static void store_exit(Notifier *n, void *data)
+{
+    /* What is left here the monitor finds missing at the next start. */
+    if (!store_hold(3000)) {
+        warn_report("rootstock: the disk of '%s' is too slow to wait for. "
+                    "What was translated last is translated again",
+                    rs->store_path);
+    }
+    tell_ahead();
+    info_report("rootstock: %" PRIu64 " reads of the translation file ended at "
+                "once, and %" PRIu64 " waited for the disk",
+                qatomic_read(&rs->reads_at_once),
+                qatomic_read(&rs->reads_later));
+}
+
+/*
+ * Makes the file sparse and gives it the length that it keeps: as long as the
+ * user allows, or 64 GiB but not more than a tenth of what the disk has free.
+ * It is never cut.
+ */
+static bool store_lengthen(Error **errp)
+{
+    g_autofree char *dir = g_path_get_dirname(rs->store_path);
+    g_autofree wchar_t *wide = g_utf8_to_utf16(dir, -1, NULL, NULL, NULL);
+    uint64_t limit = QEMU_ALIGN_DOWN(rs->store_limit, 4096);
+    OVERLAPPED io = { .hEvent = CreateEvent(NULL, TRUE, FALSE, NULL) };
+    LARGE_INTEGER size;
+    bool sparse, good;
+
+    sparse = io_ends(DeviceIoControl(rs->store, FSCTL_SET_SPARSE, NULL, 0,
+                                     NULL, 0, NULL, &io), &io, 0);
+    CloseHandle(io.hEvent);
+    if (!sparse) {
+        error_setg(errp, "the file system of '%s' has no sparse files: it has "
+                   "to be NTFS", rs->store_path);
+        return false;
+    }
+    if (!limit) {
+        ULARGE_INTEGER room;
+
+        limit = 64 * GiB;
+        if (wide && GetDiskFreeSpaceExW(wide, &room, NULL, NULL)) {
+            limit = MIN(limit, QEMU_ALIGN_DOWN(room.QuadPart / 10, 4096));
+        }
+        if (limit < 64 * MiB) {
+            error_setg(errp, "the disk of '%s' has too little room",
+                       rs->store_path);
+            return false;
+        }
+    }
+    good = GetFileSizeEx(rs->store, &size);
+    if (good) {
+        limit = MAX(limit, ROUND_UP((uint64_t)size.QuadPart, 4096));
+        if (limit != size.QuadPart) {
+            FILE_END_OF_FILE_INFO end;
+
+            end.EndOfFile.QuadPart = limit;
+            good = SetFileInformationByHandle(rs->store, FileEndOfFileInfo,
+                                              &end, sizeof(end));
+        }
+    }
+    if (!good) {
+        g_autofree char *why = windows_error();
+
+        error_setg(errp, "'%s' cannot have 0x%" PRIx64 " bytes: %s",
+                   rs->store_path, limit, why);
+        return false;
+    }
+    rs->store_size = limit;
+    return true;
+}
+
+/*
+ * Without `store` the translation file bears the machine's uuid, in the
+ * directory of %ROOTSTOCK_STORE% or else in the user's local data. NULL: the
+ * machine has no uuid by which the next start would find it.
+ */
+static char *store_place(MachineState *ms)
+{
+    const char *dir = getenv("ROOTSTOCK_STORE");
+    g_autofree char *local = g_build_filename(g_get_user_data_dir(),
+                                              "rootstock", NULL);
+    g_autofree char *name = NULL;
+    uint64_t uuid = 0;
+
+    if (object_property_find(OBJECT(ms), "uuid")) {
+        uuid = object_property_get_uint(OBJECT(ms), "uuid", NULL);
+    }
+    if (uuid) {
+        name = g_strdup_printf("0x%016" PRIx64, uuid);
+    } else if (qemu_uuid_set) {
+        name = qemu_uuid_unparse_strdup(&qemu_uuid);
+    } else {
+        return NULL;
+    }
+    dir = dir && *dir ? dir : local;
+    /* If this fails, so does making the file, which says why. */
+    g_mkdir_with_parents(dir, 0700);
+    return g_build_filename(dir, name, NULL);
+}
+
+/*
+ * Opens the file, or makes it, for this VM alone: Windows lets nobody else open
+ * it for writing. `store` stays NULL if not.
+ */
+static void store_claim(Error **errp)
+{
+    g_autofree wchar_t *path = g_utf8_to_utf16(rs->store_path, -1, NULL, NULL,
+                                               NULL);
+    HANDLE file = INVALID_HANDLE_VALUE;
+
+    if (!path) {
+        error_setg(errp, "'%s' is no name for a file", rs->store_path);
+        return;
+    }
+    /* That of a VM that has just ended may be held a little longer. */
+    for (int tries = 0; tries < 20 && file == INVALID_HANDLE_VALUE; tries++) {
+        if (tries) {
+            if (GetLastError() != ERROR_SHARING_VIOLATION) {
+                break;
+            }
+            g_usleep(25 * 1000);
+        }
+        file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL |
+                           FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
+                           NULL);
+    }
+    if (file == INVALID_HANDLE_VALUE) {
+        g_autofree char *why = windows_error();
+
+        error_setg(errp, "'%s': %s", rs->store_path, why);
+        return;
+    }
+    rs->store = file;
+    if (!store_lengthen(errp)) {
+        CloseHandle(file);
+        rs->store = NULL;
+    }
+}
+
+static void store_open(MachineState *ms)
+{
+    static Notifier notifier = { .notify = store_exit };
+    QemuThread thread;
+    Error *err = NULL;
+
+    if (!rs->store_path) {
+        rs->store_path = store_place(ms);
+    }
+    if (!rs->store_path || !*rs->store_path) {
+        return;
+    }
+    store_claim(&err);
+    if (!rs->store) {
+        warn_reportf_err(err, "rootstock: no translation file: ");
+        return;
+    }
+    qemu_mutex_init(&rs->store_lock);
+    qemu_cond_init(&rs->store_cond);
+    qemu_mutex_init(&rs->ahead_lock);
+    qemu_cond_init(&rs->ahead_cond);
+    qemu_mutex_init(&rs->fetch_lock);
+    qemu_sem_init(&rs->store_call, 0);
+    /* There is nothing to do before the machine's first reset. */
+    qatomic_set(&rs->store_held, true);
+    qemu_thread_create(&thread, "rootstock-ahead", ahead_thread, NULL,
+                       QEMU_THREAD_DETACHED);
+    qemu_thread_create(&thread, "rootstock-store", list_thread, NULL,
+                       QEMU_THREAD_DETACHED);
+    qemu_add_exit_notifier(&notifier);
+}
+
+/* For the end of the log. */
+@@tell_holds@@
+
+static void tell_low(void)
+{
+    info_report("rootstock: the monitor came to use %u MiB of its memory%s",
+                (unsigned int)(rs->low_blocks * LOW_BLOCK / MiB),
+                rs->low_waits ? ", and had to wait for Windows to have some" :
+                "");
+}
+
+/* ------------------------------------------------------------- start --- */
+
+@@firmware_span@@
+
+/*
+ * How much of its memory the monitor may use, for translated code and what it
+ * knows of it: half of what the host has beside the guest's RAM, and of what
+ * Windows would still give. It takes less work with more, but a host that runs
+ * out of memory costs far more than that.
+ */
+static uint64_t monitor_memory(uint64_t guest)
+{
+    MEMORYSTATUSEX is = { .dwLength = sizeof(is) };
+    uint64_t half = 0;
+
+    if (GlobalMemoryStatusEx(&is) && is.ullTotalPhys > guest) {
+        half = MIN(is.ullTotalPhys - guest, is.ullAvailPageFile) / 2;
+    }
+    return QEMU_ALIGN_DOWN(MIN(MAX(half, GiB), LOW_SIZE), 2 * MiB);
+}
+
+@@monitor_heap_end@@
+
+static void write_boot(void)
+{
+    MachineState *ms = current_machine;
+    MachineClass *mc = MACHINE_GET_CLASS(ms);
+    CPUARMState *env = cpu_env(first_cpu);
+    ARMCPU *cpu = ARM_CPU(first_cpu);
+    MonitorImageHeader *image = (MonitorImageHeader *)rs->image;
+    MonitorBoot *boot = (MonitorBoot *)(rs->low + AT_BOOT);
+    MemoryRegionSection ram;
+    uint64_t gicd, gicr, cache;
+
+    if (!rs->gic || rs->gic->mmio[0].addr == (hwaddr)-1 ||
+        rs->gic->mmio[1].addr == (hwaddr)-1) {
+        error_report("rootstock: the machine %s has no GICv3", mc->name);
+        exit(1);
+    }
+    /* Its distributor, and its one region of redistributors */
+    gicd = rs->gic->mmio[0].addr;
+    gicr = rs->gic->mmio[1].addr;
+    ram = memory_region_find(ms->ram, 0, 1);
+    g_assert(ram.mr);
+    if (!rs->low_used) {
+        rs->low_used = monitor_memory(ms->ram_size);
+        info_report("rootstock: the monitor may use %" PRIu64 " MiB, beside the"
+                    " guest's %" PRIu64 " MiB", rs->low_used / MiB,
+                    (uint64_t)ms->ram_size / MiB);
+    }
+    /* The monitor shares out both spans together: it needs no equal ones. */
+    cache = monitor_heap_end(rs->low_used);
+
+    memset(rs->low + AT_IMAGE, 0, image->memory);
+    memcpy(rs->low + AT_IMAGE, rs->image, rs->image_size);
+    memset(rs->low + AT_SHARED, 0, sizeof(MonitorShared));
+    *boot = (MonitorBoot) {
+        .magic = MONITOR_MAGIC,
+        .version = MONITOR_VERSION,
+        .cpus = ms->smp.cpus,
+        .image = { AT_IMAGE, image->memory },
+        .heap = { AT_HEAP, cache - AT_HEAP },
+        .cache = { cache, rs->low_used - cache },
+        .shared = { AT_SHARED, sizeof(MonitorShared) },
+        .ram = { ram.offset_within_address_space, ms->ram_size },
+        .low_base = 1ULL << rs->low_bit,
+        .arm_entry = env->pc,
+        .arm_x0 = rs->x0_set ? rs->x0 : env->xregs[0],
+        .counter_hz = cpu->gt_cntfrq_hz,
+        .tsc_hz = rs->tsc_hz,
+        .apic_hz = rs->apic_hz,
+        .pa_bits = rs->low_bit,
+        .spis = rs->spis,
+        .gicd = gicd,
+        .gicr = gicr,
+        .firmware = firmware_span(ram.mr, env->pc),
+        .engine = rs->engine,
+        .store_len = rs->store ? rs->store_size : 0,
+        .own_cpus = rs->own->there,
+        .cpu_numbers = MONITOR_CPUS_BY_16,
+        /* Nothing says whether they do, and a CPU that has them may. */
+        .mwait_leaves = 1,
+    };
+    memory_region_unref(ram.mr);
+    rs->booted = true;
+    tell_plain(false);
+
+    qemu_mutex_lock(&rs->log_lock);
+    rs->log_seen = 0;
+    qemu_mutex_unlock(&rs->log_lock);
+}
+
+@@write_tables@@
+
+static void set_registers(unsigned int index, const WHV_REGISTER_NAME *names,
+                          const WHV_REGISTER_VALUE *values, unsigned int n)
+{
+    must(whp.WHvSetVirtualProcessorRegisters(rs->vm, index, names, n, values),
+         "WHvSetVirtualProcessorRegisters");
+}
+
+static void get_registers(unsigned int index, const WHV_REGISTER_NAME *names,
+                          WHV_REGISTER_VALUE *values, unsigned int n)
+{
+    must(whp.WHvGetVirtualProcessorRegisters(rs->vm, index, names, n, values),
+         "WHvGetVirtualProcessorRegisters");
+}
+
+static void make_vcpu(AccelCPUState *a, unsigned int index)
+{
+    must(whp.WHvCreateVirtualProcessor(rs->vm, index, 0),
+         "WHvCreateVirtualProcessor");
+    a->made = true;
+}
+
+/*
+ * On its own thread, out of the guest. For a reset it is made anew, as nothing
+ * else gives all of its state back, its APIC's too.
+ */
+static void start_vcpu(AccelCPUState *a, unsigned int index)
+{
+#define SEGMENT(selector, attributes, limit) \
+    { .Segment = { 0, limit, selector, { .Attributes = attributes } } }
+#define DATA SEGMENT(0x10, 0xc093, 0xffffffff)
+#define VALUE(value) { .Reg64 = value }
+    static const WHV_REGISTER_NAME names[] = {
+        WHvX64RegisterCs, WHvX64RegisterDs, WHvX64RegisterEs, WHvX64RegisterFs,
+        WHvX64RegisterGs, WHvX64RegisterSs, WHvX64RegisterLdtr,
+        WHvX64RegisterTr, WHvX64RegisterCr0, WHvX64RegisterCr3,
+        WHvX64RegisterCr4, WHvX64RegisterEfer, WHvX64RegisterRip,
+        WHvX64RegisterRdi, WHvX64RegisterRsi, WHvX64RegisterRflags,
+        /* All but the first would wait for another one's start signal. */
+        WHvRegisterInternalActivityState,
+    };
+    const WHV_REGISTER_VALUE values[] = {
+        SEGMENT(8, 0xa09b, 0xffffffff), DATA, DATA, DATA,
+        DATA, DATA, SEGMENT(0, 0x82, 0),
+        SEGMENT(0, 0x8b, 0x67),
+        VALUE(1ULL << 31 | 1 << 5 | 1 << 4 | 1 << 1 | 1), /* PG NE ET MP PE */
+        VALUE(AT_TABLES),
+        VALUE(1 << 10 | 1 << 9 | 1 << 5),   /* OSXMMEXCPT OSFXSR PAE */
+        VALUE(1 << 11 | 1 << 10 | 1 << 8),  /* NXE LMA LME */
+        VALUE(AT_IMAGE), VALUE(AT_BOOT), VALUE(index), VALUE(2), VALUE(0),
+    };
+
+    QEMU_BUILD_BUG_ON(ARRAY_SIZE(names) != ARRAY_SIZE(values));
+    if (a->ran) {
+        must(whp.WHvDeleteVirtualProcessor(rs->vm, index),
+             "WHvDeleteVirtualProcessor");
+        a->made = a->ran = false;
+    }
+    if (!a->made) {
+        make_vcpu(a, index);
+    }
+    a->ran = true;
+    set_registers(index, names, values, ARRAY_SIZE(names));
+}
+
+/* Has it come out of the guest: at once, or as soon as it goes in. */
+static void kick_out(unsigned int index)
+{
+    whp.WHvCancelRunVirtualProcessor(rs->vm, index, 0);
+}
+
+static void rootstock_kick_vcpu(CPUState *cpu)
+{
+    if (cpu->accel) {
+        kick_out(cpu->cpu_index);
+    }
+}
+
+/* --------------------------------------------------------------- run --- */
+
+@@print_log@@
+
+@@finish_log@@
+
+static void log_exit(Notifier *n, void *data)
+{
+    if (rs->booted && !qatomic_read(&rs->refused)) {
+        finish_log();
+        tell_low();
+        tell_holds();
+    }
+}
+
+static void print_vcpu(const AccelCPUState *a, unsigned int index)
+{
+    enum { N = 21 };
+    static const char *const what[N] = {
+        "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9",
+        "r10", "r11", "r12", "r13", "r14", "r15", "rip", "flags", "cr2", "cr3",
+        "cr4",
+    };
+    WHV_REGISTER_NAME names[N];
+    WHV_REGISTER_VALUE is[N];
+
+    for (int i = 0; i < 18; i++) {
+        names[i] = WHvX64RegisterRax + i;
+    }
+    names[18] = WHvX64RegisterCr2;
+    names[19] = WHvX64RegisterCr3;
+    names[20] = WHvX64RegisterCr4;
+    if (!a->made || FAILED(whp.WHvGetVirtualProcessorRegisters(
+                               rs->vm, index, names, N, is))) {
+        return;
+    }
+    fprintf(stderr, "vCPU %u:", index);
+    for (int i = 0; i < N; i++) {
+        fprintf(stderr, "%s%s %016llx", i % 4 ? " " : "\n", what[i],
+                (unsigned long long)is[i].Reg64);
+    }
+    fprintf(stderr, "\n");
+}
+
+static const MonitorRegisters *registers(unsigned int index);
+
+@@parks_now@@
+
+@@forget_late@@
+
+@@monitor_call@@
+
+/*
+ * The vCPU makes its access again, as there is memory now, or was a moment ago.
+ * -1: it has done so for seconds.
+ */
+static int again(AccelCPUState *a, unsigned int index, uint64_t at)
+{
+    const WHV_MEMORY_ACCESS_CONTEXT *m = &a->exit.MemoryAccess;
+    int64_t now = g_get_monotonic_time();
+    uint64_t rip = a->exit.VpContext.Rip;
+
+    if (a->again_at != at || a->again_rip != rip ||
+        now - a->again_when > 100 * 1000) {
+        a->again_at = at;
+        a->again_rip = rip;
+        a->agains = 0;
+    }
+    a->again_when = now;
+    if (++a->agains < 1000) {
+        return 0;
+    }
+    if (a->agains < 5000) {
+        g_usleep(1000);
+        return 0;
+    }
+    finish_log();
+    error_report("rootstock: vCPU %u can't %s 0x%" PRIx64 ", from 0x%" PRIx64
+                 ". The instruction has %u bytes: %02x %02x %02x %02x %02x "
+                 "%02x %02x %02x", index,
+                 m->AccessInfo.AccessType == WHvMemoryAccessRead ? "read" :
+                 m->AccessInfo.AccessType == WHvMemoryAccessWrite ? "write" :
+                 "run", at, rip, m->InstructionByteCount,
+                 m->InstructionBytes[0], m->InstructionBytes[1],
+                 m->InstructionBytes[2], m->InstructionBytes[3],
+                 m->InstructionBytes[4], m->InstructionBytes[5],
+                 m->InstructionBytes[6], m->InstructionBytes[7]);
+    return -1;
+}
+
+/*
+ * The bytes of the instruction, where the CPU has not told them. It is one of
+ * the monitor's, so it lies in the monitor's memory.
+ */
+static size_t fetch_code(unsigned int index, uint64_t rip, uint8_t *code,
+                         size_t size)
+{
+    size_t n = 0;
+
+    while (n < size) {
+        WHV_TRANSLATE_GVA_RESULT result;
+        WHV_GUEST_PHYSICAL_ADDRESS at;
+        size_t some = MIN(size - n, 4096 - (rip + n) % 4096);
+
+        if (FAILED(whp.WHvTranslateGva(rs->vm, index, rip + n,
+                                       WHvTranslateGvaFlagValidateRead |
+                                       WHvTranslateGvaFlagPrivilegeExempt,
+                                       &result, &at)) ||
+            result.ResultCode != WHvTranslateGvaResultSuccess) {
+            break;
+        }
+        /* It comes with the page, or with the address itself. */
+        at = (at & ~4095ULL) | (rip + n) % 4096;
+        if (at + some > rs->low_used) {
+            break;
+        }
+        low_need(at, some);
+        memcpy(code + n, rs->low + at, some);
+        n += some;
+    }
+    return n;
+}
+
+/* An access where the platform has no memory, or none for that. */
+static int memory_exit(AccelCPUState *a, unsigned int index, bool own)
+{
+    const WHV_MEMORY_ACCESS_CONTEXT *m = &a->exit.MemoryAccess;
+    uint64_t rip = a->exit.VpContext.Rip, at = m->Gpa;
+    uint64_t low = 1ULL << rs->low_bit, value = 0;
+    bool write = m->AccessInfo.AccessType == WHvMemoryAccessWrite;
+    WHV_REGISTER_NAME names[2] = { WHvX64RegisterRip };
+    WHV_REGISTER_VALUE values[2];
+    size_t n = MIN(m->InstructionByteCount, sizeof(m->InstructionBytes));
+    uint8_t code[16];
+    Mov mov;
+
+    if (at < rs->low_used) {
+        if (!qatomic_load_acquire(&rs->low_there[at / LOW_BLOCK])) {
+            low_need(at, 1);
+            return 0;
+        }
+        return again(a, index, at);
+    }
+    if (slot_has(at, write)) {
+        return again(a, index, at);
+    }
+    if (own) {
+        finish_log();
+        error_report("rootstock: the monitor's own vCPU went to a device, "
+                     "at 0x%" PRIx64, at);
+        return -1;
+    }
+    memcpy(code, m->InstructionBytes, n);
+    if (!n) {
+        n = fetch_code(index, rip, code, sizeof(code));
+    }
+    /*
+     * The monitor goes to a device by a plain mov alone. With any other the
+     * guest reached for memory that has just gone: until its tables say so too
+     * it comes back.
+     */
+    if (m->AccessInfo.AccessType == WHvMemoryAccessExecute ||
+        !mov_decode(code, n, &mov)) {
+        return again(a, index, at);
+    }
+    names[1] = WHvX64RegisterRax + mov.reg;
+    get_registers(index, &names[1], &values[1], 1);
+    if (mov.write) {
+        value = mov_part(&mov, values[1].Reg64);
+    }
+    address_space_rw(&address_space_memory, at >= low ? at - low : at,
+                     MEMTXATTRS_UNSPECIFIED, &value, mov.bytes, mov.write);
+    values[0] = (WHV_REGISTER_VALUE) { .Reg64 = rip + mov.len };
+    if (!mov.write) {
+        values[1].Reg64 = mov_read(&mov, values[1].Reg64, value);
+    }
+    set_registers(index, names, values, mov.write ? 1 : 2);
+    return 0;
+}
+
+/* The monitor's `out`, in front of which the vCPU came out */
+static int port_exit(AccelCPUState *a, unsigned int index)
+{
+    const WHV_X64_IO_PORT_ACCESS_CONTEXT *io = &a->exit.IoPortAccess;
+    const WHV_REGISTER_NAME rip = WHvX64RegisterRip;
+    WHV_REGISTER_VALUE behind = {
+        .Reg64 = a->exit.VpContext.Rip + a->exit.VpContext.InstructionLength,
+    };
+
+    if (io->PortNumber != MONITOR_PORT || !io->AccessInfo.IsWrite ||
+        io->AccessInfo.AccessSize != 4 || io->AccessInfo.StringOp ||
+        io->AccessInfo.RepPrefix) {
+        error_report("rootstock: the monitor used I/O port 0x%x",
+                     io->PortNumber);
+        return -1;
+    }
+    set_registers(index, &rip, &behind, 1);
+    return monitor_call(a, index, (uint32_t)io->Rax);
+}
+
+/* Goes into the guest once. As monitor_call(), or -1 */
+static int run_once(AccelCPUState *a, unsigned int index)
+{
+    HRESULT r = whp.WHvRunVirtualProcessor(rs->vm, index, &a->exit,
+                                           sizeof(a->exit));
+
+    if (FAILED(r)) {
+        finish_log();
+        error_report("rootstock: running vCPU %u: 0x%08lx", index,
+                     (unsigned long)r);
+        return -1;
+    }
+    return 0;
+}
+
+/* What the vCPU came out of the guest for. As monitor_call(), or -1 */
+static int handle_exit(AccelCPUState *a, unsigned int index, bool own)
+{
+    switch (a->exit.ExitReason) {
+    case WHvRunVpExitReasonMemoryAccess:
+        return memory_exit(a, index, own);
+    case WHvRunVpExitReasonX64IoPortAccess:
+        return port_exit(a, index);
+    case WHvRunVpExitReasonNone:
+        return 0;
+    case WHvRunVpExitReasonCanceled:
+        return EXCP_INTERRUPT;
+    case WHvRunVpExitReasonUnrecoverableException:
+        finish_log();
+        error_report("rootstock: the monitor faulted in its fault handler");
+        return -1;
+    default:
+        finish_log();
+        error_report("rootstock: the platform left with reason 0x%x at 0x%"
+                     PRIx64 ", which this QEMU does not know",
+                     a->exit.ExitReason, (uint64_t)a->exit.VpContext.Rip);
+        return -1;
+    }
+}
+
+/*
+ * Runs until something is to be done under the BQL: what that is comes back
+ * from monitor_call(), or is EXCP_INTERRUPT where @leave asks for it, or -1.
+ */
+static int run_until(CPUState *cpu, const bool *leave)
+{
+    int ret;
+
+    bql_unlock();
+    cpu_exec_start(cpu);
+
+    do {
+        /*
+         * Pairs with the store-release in cpu_exit, or in park(). Whoever asks
+         * behind this look kicks, which ends the next run at once.
+         */
+        if (qatomic_load_acquire(leave)) {
+            ret = EXCP_INTERRUPT;
+            break;
+        }
+        accel_cpu_ioctl_begin(cpu);
+        ret = run_once(cpu->accel, cpu->cpu_index);
+        accel_cpu_ioctl_end(cpu);
+        if (ret == 0) {
+            ret = handle_exit(cpu->accel, cpu->cpu_index, false);
+        }
+    } while (ret == 0);
+
+    cpu_exec_end(cpu);
+    bql_lock();
+    forget_late(cpu->accel, cpu->cpu_index);
+    if (ret < 0) {
+        print_vcpu(cpu->accel, cpu->cpu_index);
+        vm_stop(RUN_STATE_INTERNAL_ERROR);
+    }
+    return ret;
+}
+
+/* ----------------------------------------- a vCPU of the monitor's --- */
+
+static void *own_thread(void *arg)
+{
+    OwnCPU *own = arg;
+
+    qemu_mutex_lock(&own->lock);
+    for (;;) {
+        int ret;
+
+        while (!own->runs || own->holds || own->a.parked) {
+            qemu_cond_wait(&own->cond, &own->lock);
+        }
+        if (own->fresh) {
+            start_vcpu(&own->a, own->index);
+            own->fresh = false;
+        }
+        own->inside = true;
+        qemu_mutex_unlock(&own->lock);
+        do {
+            ret = run_once(&own->a, own->index);
+            if (ret == 0) {
+                ret = handle_exit(&own->a, own->index, true);
+            }
+        } while (ret == 0);
+        if (ret < 0) {
+            print_vcpu(&own->a, own->index);
+            qemu_system_vmstop_request_prepare();
+            qemu_system_vmstop_request(RUN_STATE_INTERNAL_ERROR);
+        }
+        qemu_mutex_lock(&own->lock);
+        forget_late(&own->a, own->index);
+        own->inside = false;
+        if (ret < 0) {
+            own->runs = false;
+        }
+        qemu_cond_broadcast(&own->cond);
+    }
+    return NULL;
+}
+
+/* Under its lock: it is out of the guest behind this, if it may not be there */
+static void own_wait_out(OwnCPU *own)
+{
+    while (own->inside) {
+        kick_out(own->index);
+        qemu_cond_timedwait(&own->cond, &own->lock, 2);
+    }
+}
+
+@@own_hold@@
+
+@@own_release@@
+
+@@own_go@@
+
+@@own_unpark@@
+
+@@own_parks@@
+
+/*
+ * At each reset, while it is held. It is made at the first, if the monitor has
+ * work for one and the host has a thread that the ARM machine leaves: sharing
+ * one with the guest's vCPUs it would only be in their way.
+ */
+static void own_reset(void)
+{
+    const MonitorImageHeader *image = (MonitorImageHeader *)rs->image;
+    unsigned int cpus = current_machine->smp.cpus;
+    OwnCPU *own = rs->own;
+
+    if (!own->there && (image->own_cpus & 0xff) &&
+        cpus < MONITOR_MAX_CPUS && g_get_num_processors() > cpus) {
+        own->index = current_machine->smp.max_cpus;
+        /* The monitor numbers it so. */
+        g_assert(own->index == cpus);
+        own->holds = 1;
+        own->there = true;
+        qemu_thread_create(&own->thread, "rootstock-own", own_thread, own,
+                           QEMU_THREAD_DETACHED);
+        info_report("rootstock: the monitor has a vCPU of its own");
+    }
+    own->fresh = true;
+    own->a.parked = false;
+}
+
+@@run_vcpu@@
+
+/* --------------------------------------------------------- registers --- */
+
+@@park_one@@
+
+@@release@@
+
+@@registers@@
+
+@@copy_registers@@
+
+/* How long the monitor may take, in ms. It is asked between two instructions */
+#define PARK_TIME 2000
+/* Where a vCPU was too late nobody waits for it again so soon. */
+#define PARK_AGAIN 30000
+
+@@park@@
+
+/*
+ * The first to hear that the machine stops, and the last that it runs. The
+ * vCPUs park before the devices come to rest, as what a vCPU still has to do
+ * to its next ARM instruction may be a device's.
+ */
+static void state_changed(void *opaque, bool running, RunState state)
+{
+    if (!running && state != RUN_STATE_SHUTDOWN &&
+        state != RUN_STATE_INTERNAL_ERROR) {
+        park();
+    }
+    if (running) {
+        release();
+    }
+    own_go(running);
+}
+
+static void *vcpu_thread(void *arg)
+{
+    CPUState *cpu = arg;
+
+    rcu_register_thread();
+    bql_lock();
+    qemu_thread_get_self(cpu->thread);
+    cpu->thread_id = qemu_get_thread_id();
+    current_cpu = cpu;
+    qemu_sem_init(&cpu->sem, 0);        /* cpus_kick_thread() posts it */
+    cpu->accel = g_new0(AccelCPUState, 1);
+    make_vcpu(cpu->accel, cpu->cpu_index);
+    cpu->vcpu_dirty = true;
+    cpu_thread_signal_created(cpu);
+    qemu_guest_random_seed_thread_part2(cpu->random_seed);
+
+    do {
+        qemu_process_cpu_events(cpu);
+        if (!cpu_can_run(cpu)) {
+            continue;
+        }
+        if (!cpu->accel->parked) {
+            run_vcpu(cpu);
+        } else if (cpu_work_list_empty(cpu)) {
+            qemu_cond_wait_bql(cpu->halt_cond);
+        }
+    } while (!cpu->unplug || cpu_can_run(cpu));
+
+    whp.WHvDeleteVirtualProcessor(rs->vm, cpu->cpu_index);
+    g_free(cpu->accel);
+    cpu->accel = NULL;
+    cpu_thread_signal_destroyed(cpu);
+    bql_unlock();
+    rcu_unregister_thread();
+    return NULL;
+}
+
+@@rootstock_create_vcpu_thread@@
+
+@@rootstock_cpu_thread_is_idle@@
+
+/* All vCPUs are out of the guest. The first one is told of a reset first. */
+static void rootstock_synchronize_post_reset(CPUState *cpu)
+{
+    if (cpu == first_cpu) {
+        bool there = rs->own->there;
+
+        if (there) {
+            own_hold();
+        }
+        own_reset();
+        if (rs->store) {
+            store_hold(INT_MAX);
+            tell_ahead();
+        }
+        rs->ended = false;
+        rs->park_failed = 0;
+        write_tables();
+        write_boot();
+        if (rs->store) {
+            qatomic_set(&rs->store_held, false);
+        }
+        own_release();
+    }
+    cpu->vcpu_dirty = true;
+    cpu->accel->parked = false;
+}
+
+static void rootstock_synchronize_post_init(CPUState *cpu)
+{
+}
+
+/*
+ * Once they are here they stay until the machine runs again, with what a
+ * debugger may have written over them, which the guest never sees.
+ */
+static void rootstock_synchronize_state(CPUState *cpu)
+{
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+
+    /*
+     * A vCPU's own thread, in a device's work, cannot wait for the others. And
+     * whoever asks for one vCPU after the other waits for one that hangs only
+     * once: the copies are then as they were read, or never were.
+     */
+    if (!current_cpu && !cpu->accel->parked &&
+        (!rs->park_failed || now - rs->park_failed > PARK_AGAIN)) {
+        park();
+    }
+}
+
+@@rootstock_synchronize_pre_loadvm@@
+
+@@rootstock_insert_breakpoint@@
+
+static void rootstock_accel_ops_class_init(ObjectClass *oc, const void *data)
+{
+    AccelOpsClass *ops = ACCEL_OPS_CLASS(oc);
+
+    ops->create_vcpu_thread = rootstock_create_vcpu_thread;
+    ops->kick_vcpu_thread = rootstock_kick_vcpu;
+    ops->cpu_thread_is_idle = rootstock_cpu_thread_is_idle;
+    ops->handle_interrupt = generic_handle_interrupt;
+    ops->synchronize_post_reset = rootstock_synchronize_post_reset;
+    ops->synchronize_post_init = rootstock_synchronize_post_init;
+    ops->synchronize_state = rootstock_synchronize_state;
+    ops->synchronize_pre_loadvm = rootstock_synchronize_pre_loadvm;
+    ops->insert_gdbstub_breakpoint = rootstock_insert_breakpoint;
+    ops->remove_gdbstub_breakpoint = rootstock_insert_breakpoint;
+}
+
+/* ------------------------------------------------------- the machine --- */
+
+@@load_monitor@@
+
+typedef struct Leaf {
+    uint32_t eax, ebx, ecx, edx;
+} Leaf;
+
+/* What the PC's CPU says. The platform has a machine see no more than that. */
+static Leaf leaf(uint32_t function)
+{
+    Leaf is = { };
+
+    if (__get_cpuid_max(function & 0x80000000, NULL) >= function) {
+        __cpuid_count(function, 0, is.eax, is.ebx, is.ecx, is.edx);
+    }
+    return is;
+}
+
+/* The one of the needs that a vCPU may have though the PC's CPU doesn't, and
+ * that a monitor with MONITOR_XAPIC does without: choose_apic. */
+static bool is_x2apic(const char *name)
+{
+    return !strcmp(name, "x2APIC");
+}
+
+/* What the monitor asks for as it starts, and ends without */
+static bool check_cpu(Error **errp)
+{
+    const MonitorImageHeader *image = (MonitorImageHeader *)rs->image;
+
+#define NEED(name, function, reg, bit) \
+    if (!is_x2apic(name) && !(leaf(function).reg & 1U << (bit))) { \
+        error_setg(errp, "this PC's CPU has no %s", name); \
+        return false; \
+    }
+    MONITOR_NEEDS(NEED)
+#undef NEED
+    if (!(leaf(1).ecx & 1 << 24) && !(image->own_cpus & MONITOR_COUNTS)) {
+        error_setg(errp, "this PC's CPU has no TSC deadline timer, as none of "
+                   "AMD's has, and this monitor needs one: take a newer "
+                   "rootstock.bin");
+        return false;
+    }
+    return true;
+}
+
+static uint64_t capability(WHV_CAPABILITY_CODE code)
+{
+    uint64_t is = 0;
+    UINT32 n;
+
+    return FAILED(whp.WHvGetCapability(code, &is, sizeof(is), &n)) ? 0 : is;
+}
+
+static bool load_platform(Error **errp)
+{
+    HMODULE dll = LoadLibraryExW(L"WinHvPlatform.dll", NULL,
+                                 LOAD_LIBRARY_SEARCH_SYSTEM32);
+
+    if (!dll) {
+        /* reims-ctl looks for "Windows feature" in these two. */
+        error_setg(errp, "Windows has no WinHvPlatform.dll: turn on the "
+                   "Windows feature 'Windows Hypervisor Platform', and restart "
+                   "the PC");
+        return false;
+    }
+#define F(name) \
+    whp.name = (typeof(name) *)(void *)GetProcAddress(dll, #name); \
+    if (!whp.name) { \
+        error_setg(errp, "this Windows is too old: it has no " #name); \
+        return false; \
+    }
+    PLATFORM(F)
+#undef F
+    whp.WHvAdviseGpaRange = (typeof(WHvAdviseGpaRange) *)(void *)
+        GetProcAddress(dll, "WHvAdviseGpaRange");
+    if (!(uint32_t)capability(WHvCapabilityCodeHypervisorPresent)) {
+        error_setg(errp, "this Windows runs no hypervisor: turn on the CPU's "
+                   "virtualization (AMD SVM, Intel VT-x) in the PC's BIOS, and "
+                   "the Windows feature 'Windows Hypervisor Platform'");
+        return false;
+    }
+    return true;
+}
+
+static bool set_property(WHV_PARTITION_PROPERTY_CODE code, const void *value,
+                         size_t size, const char *what, Error **errp)
+{
+    HRESULT r = whp.WHvSetPartitionProperty(rs->vm, code, value, size);
+
+    if (FAILED(r)) {
+        error_setg(errp, "the platform doesn't take %s: 0x%08lx", what,
+                   (unsigned long)r);
+    }
+    return SUCCEEDED(r);
+}
+
+/* A partition with all that a machine has but memory and vCPUs */
+static bool make_partition(WHV_X64_LOCAL_APIC_EMULATION_MODE apic, UINT32 cpus,
+                           Error **errp)
+{
+    const Leaf power = leaf(0x80000007);
+    /* The platform doesn't say that the counter's rate is constant. */
+    const WHV_X64_CPUID_RESULT rate = {
+        .Function = 0x80000007,
+        .Eax = power.eax, .Ebx = power.ebx, .Ecx = power.ecx, .Edx = power.edx,
+    };
+    HRESULT r = whp.WHvCreatePartition(&rs->vm);
+
+    if (FAILED(r)) {
+        error_setg(errp, "creating a virtual machine: 0x%08lx",
+                   (unsigned long)r);
+        return false;
+    }
+    if (!set_property(WHvPartitionPropertyCodeProcessorCount, &cpus,
+                      sizeof(cpus), "the number of vCPUs", errp) ||
+        !set_property(WHvPartitionPropertyCodeLocalApicEmulationMode, &apic,
+                      sizeof(apic),
+                      apic == WHvX64LocalApicEmulationModeX2Apic ?
+                      "an x2APIC" : "an xAPIC", errp) ||
+        !set_property(WHvPartitionPropertyCodeCpuidResultList, &rate,
+                      sizeof(rate), "a leaf of CPUID", errp)) {
+        goto fail;
+    }
+    r = whp.WHvSetupPartition(rs->vm);
+    if (FAILED(r)) {
+        error_setg(errp, "setting up a virtual machine: 0x%08lx",
+                   (unsigned long)r);
+        goto fail;
+    }
+    return true;
+fail:
+    whp.WHvDeletePartition(rs->vm);
+    rs->vm = NULL;
+    return false;
+}
+
+/* What the program of probe.h leaves, and where */
+enum { PROBE_SIZE = 0x3000, PROBE_CODE = 0x1000, PROBE_ASKS = 0x1800,
+       PROBE_SAYS = 0x2000, PROBE_CPUID = 0x2100 };
+typedef struct ProbeSays {
+    uint32_t step, before, after, version, waits;
+} ProbeSays;
+
+static const uint32_t probe_leaves[] = {
+    0x1, 0x7, 0xd, 0x80000001, 0x80000007, 0x40000000, 0x40000001, 0x40000003,
+    0x40000004, 0xffffffff,
+};
+
+static DWORD WINAPI probe_watch(void *ended)
+{
+    if (WaitForSingleObject(ended, 5000) == WAIT_TIMEOUT) {
+        /* Until it is out: one that comes before the vCPU runs may be lost. */
+        do {
+            whp.WHvCancelRunVirtualProcessor(rs->vm, 0, 0);
+        } while (WaitForSingleObject(ended, 50) == WAIT_TIMEOUT);
+    }
+    return 0;
+}
+
+/*
+ * Runs a small program in a machine with this kind of APIC. Says whether the
+ * monitor can go by it: the CPU there says x2APIC or not to match, has all else
+ * that is needed, and an interrupt that it sends to itself arrives. `told` gets
+ * a line about it, for whoever has only the log.
+ */
+static bool probe(WHV_X64_LOCAL_APIC_EMULATION_MODE mode, GString *told)
+{
+    const bool x2 = mode == WHvX64LocalApicEmulationModeX2Apic;
+    const WHV_X64_SEGMENT_REGISTER code = {
+        .Limit = 0xffffffff, .Selector = 8, .Attributes = 0xc09b,
+    }, data = {
+        .Limit = 0xffffffff, .Selector = 16, .Attributes = 0xc093,
+    };
+    const WHV_REGISTER_NAME names[] = {
+        WHvX64RegisterCs, WHvX64RegisterDs, WHvX64RegisterEs, WHvX64RegisterSs,
+        WHvX64RegisterCr0, WHvX64RegisterRip, WHvX64RegisterRflags,
+        WHvX64RegisterIdtr,
+    };
+    const WHV_REGISTER_VALUE values[] = {
+        { .Segment = code }, { .Segment = data }, { .Segment = data },
+        { .Segment = data }, { .Reg64 = 0x11 }, { .Reg64 = PROBE_CODE },
+        { .Reg64 = 2 }, { .Table = { .Limit = 0 } },
+    };
+    WHV_RUN_VP_EXIT_CONTEXT is = { };
+    Error *err = NULL;
+    uint8_t *memory;
+    HANDLE ended, watch;
+    ProbeSays says;
+    Leaf leaves[ARRAY_SIZE(probe_leaves) - 1];
+    HRESULT r;
+    const char *lacks = NULL;
+    bool good = false;
+
+    g_string_append_printf(told, "%s: ", x2 ? "x2APIC" : "xAPIC");
+    if (!make_partition(mode, 1, &err)) {
+        g_string_append(told, error_get_pretty(err));
+        error_free(err);
+        return false;
+    }
+    memory = VirtualAlloc(NULL, PROBE_SIZE, MEM_RESERVE | MEM_COMMIT,
+                          PAGE_READWRITE);
+    ended = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_assert(memory && ended);
+    if (x2) {
+        memcpy(memory + PROBE_CODE, probe_x2apic, sizeof(probe_x2apic));
+    } else {
+        memcpy(memory + PROBE_CODE, probe_xapic, sizeof(probe_xapic));
+    }
+    memcpy(memory + PROBE_ASKS, probe_leaves, sizeof(probe_leaves));
+
+    r = whp.WHvMapGpaRange(rs->vm, memory, 0, PROBE_SIZE,
+                           WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite |
+                           WHvMapGpaRangeFlagExecute);
+    if (SUCCEEDED(r)) {
+        r = whp.WHvCreateVirtualProcessor(rs->vm, 0, 0);
+    }
+    if (SUCCEEDED(r)) {
+        r = whp.WHvSetVirtualProcessorRegisters(rs->vm, 0, names,
+                                                ARRAY_SIZE(names), values);
+        watch = CreateThread(NULL, 0, probe_watch, ended, 0, NULL);
+        g_assert(watch);
+        while (SUCCEEDED(r)) {
+            r = whp.WHvRunVirtualProcessor(rs->vm, 0, &is, sizeof(is));
+            /* The platform's own reasons to come out are none of ours. */
+            if (is.ExitReason != WHvRunVpExitReasonNone) {
+                break;
+            }
+        }
+        SetEvent(ended);
+        WaitForSingleObject(watch, INFINITE);
+        CloseHandle(watch);
+        whp.WHvDeleteVirtualProcessor(rs->vm, 0);
+    }
+    memcpy(&says, memory + PROBE_SAYS, sizeof(says));
+    memcpy(leaves, memory + PROBE_CPUID, sizeof(leaves));
+    whp.WHvDeletePartition(rs->vm);
+    rs->vm = NULL;
+    VirtualFree(memory, 0, MEM_RELEASE);
+    CloseHandle(ended);
+
+#define NEED(name, function, reg, bit) \
+    for (unsigned int i = 0; i < ARRAY_SIZE(leaves); i++) { \
+        if (probe_leaves[i] == (function) && !is_x2apic(name) && !lacks && \
+            !(leaves[i].reg & 1U << (bit))) { \
+            lacks = name; \
+        } \
+    }
+    if (says.step) {
+        MONITOR_NEEDS(NEED)
+    }
+#undef NEED
+    if (FAILED(r)) {
+        g_string_append_printf(told, "0x%08lx", (unsigned long)r);
+    } else if (is.ExitReason != WHvRunVpExitReasonX64IoPortAccess ||
+               says.step != 4) {
+        g_string_append(told, "it doesn't work");
+    } else if (!(says.waits & 1 << 1)) {
+        g_string_append(told, "an interrupt got lost");
+    } else if (x2 != !!(leaves[0].ecx & 1 << 21)) {
+        g_string_append_printf(told, "the CPU there says that it has %s x2APIC",
+                               x2 ? "no" : "an");
+    } else if (lacks) {
+        g_string_append_printf(told, "the CPU there has no %s", lacks);
+    } else {
+        g_string_append(told, "good");
+        good = true;
+    }
+    g_string_append_printf(told, " (exit 0x%x at 0x%llx, step %u, base 0x%x "
+                           "then 0x%x, version 0x%x, waits 0x%x; CPUID",
+                           (unsigned int)is.ExitReason, is.VpContext.Rip,
+                           says.step, says.before, says.after, says.version,
+                           says.waits);
+    for (unsigned int i = 0; i < ARRAY_SIZE(leaves); i++) {
+        g_string_append_printf(told, " %x:%x,%x,%x,%x", probe_leaves[i],
+                               leaves[i].eax, leaves[i].ebx, leaves[i].ecx,
+                               leaves[i].edx);
+    }
+    g_string_append(told, ")");
+    return good;
+}
+
+/*
+ * Whether vCPUs get an x2APIC isn't documented for a CPU that has none, as
+ * AMD's before Zen 2. So it is tried, and the older kind behind it: each access
+ * to its registers is one to memory then, and a call to another vCPU takes two.
+ */
+static bool choose_apic(Error **errp)
+{
+    const MonitorImageHeader *image = (MonitorImageHeader *)rs->image;
+    const char *force = getenv("ROOTSTOCK_APIC");
+    g_autoptr(GString) told = g_string_new(NULL);
+
+    if (!force || strcmp(force, "xapic")) {
+        rs->apic_mode = WHvX64LocalApicEmulationModeX2Apic;
+        if (probe(rs->apic_mode, told)) {
+            goto found;
+        }
+        g_string_append(told, "; ");
+    }
+    rs->apic_mode = WHvX64LocalApicEmulationModeXApic;
+    if (!probe(rs->apic_mode, told)) {
+        error_setg(errp, "Windows gives a virtual machine no local APIC that "
+                   "the monitor can use: %s", told->str);
+        return false;
+    }
+    if (!(image->own_cpus & MONITOR_XAPIC)) {
+        error_setg(errp, "Windows gives a virtual machine no x2APIC on this "
+                   "CPU, and this monitor needs one: take a newer "
+                   "rootstock.bin");
+        return false;
+    }
+found:
+    if (rs->check) {
+        printf("Local APIC: %s\n", told->str);
+    } else {
+        info_report("rootstock: the vCPUs have an %s",
+                    rs->apic_mode == WHvX64LocalApicEmulationModeX2Apic ?
+                    "x2APIC" : "xAPIC");
+    }
+    return true;
+}
+
+static bool open_platform(MachineState *ms, Error **errp)
+{
+    /* One more, for the monitor's own */
+    const UINT32 cpus = MIN(ms->smp.max_cpus + 1, MONITOR_MAX_CPUS);
+
+    rs->low_bit = LOW_BIT;
+    rs->tsc_hz = capability(WHvCapabilityCodeProcessorClockFrequency);
+    rs->apic_hz = capability(WHvCapabilityCodeInterruptClockFrequency);
+    if (!rs->tsc_hz || !rs->apic_hz) {
+        error_setg(errp, "this Windows is too old: it doesn't tell the rate of "
+                   "the CPU's clocks");
+        return false;
+    }
+    return choose_apic(errp) && make_partition(rs->apic_mode, cpus, errp);
+}
+
+/*
+ * For `check=`: a sentence, and 0 it can, 1 it can't, 2 nobody knows. The check
+ * is `abi`, of the monitor's file alone, `on`, or the macOS that is to run.
+ */
+static G_NORETURN void tell_check(Error *err)
+{
+    Leaf basic = leaf(1);
+    unsigned int family = basic.eax >> 8 & 0xf;
+    unsigned int model = (basic.eax >> 4 & 0xf) | (basic.eax >> 12 & 0xf0);
+
+    if (family == 0xf) {
+        family += basic.eax >> 20 & 0xff;
+    }
+    if (err) {
+        printf("Rootstock can't run here: %s\n", error_get_pretty(err));
+        exit(1);
+    }
+    if (!strcmp(rs->check, "abi")) {
+        printf("This monitor and this QEMU go together: both speak version %u "
+               "of the interface\n", MONITOR_VERSION);
+        exit(0);
+    }
+    switch (whole_check()) {
+    case WHOLE_TORN:
+        printf("Rootstock can't run here: this PC's CPU (family %u, model %u) "
+               "shows values that are half written\n", family, model);
+        exit(1);
+    case WHOLE_UNKNOWN:
+        printf("Rootstock finds all it needs here, but its test of this CPU "
+               "(family %u, model %u) had no two processors to itself\n",
+               family, model);
+        exit(2);
+    default:
+        printf("Rootstock can run here: its test of this CPU (family %u, model "
+               "%u) found nothing wrong\n", family, model);
+        exit(0);
+    }
+}
+
+static int rootstock_init_machine(AccelState *as, MachineState *ms)
+{
+    static Notifier notifier = { .notify = log_exit };
+    static Error *blocker;
+    Slot low = { .at = 0, .size = LOW_SIZE };
+    Error *err = NULL;
+
+    rs = ROOTSTOCK_ACCEL(as);
+    object_property_add_child(OBJECT(ms), "rootstock", OBJECT(rs));
+    accel_blocker_init();
+    qemu_mutex_init(&rs->log_lock);
+    qemu_mutex_init(&rs->low_lock);
+    qemu_cond_init(&rs->park_cond);
+    qemu_add_vm_change_state_handler_prio(state_changed, NULL, INT_MAX);
+    /* The debugger may look, but not step: it is not let in without this. */
+    as->gdbstub.sstep_flags = SSTEP_ENABLE;
+    rs->own = g_new0(OwnCPU, 1);
+    qemu_mutex_init(&rs->own->lock);
+    qemu_cond_init(&rs->own->cond);
+    rs->log_line = g_string_new(NULL);
+    qemu_mutex_init(&rs->slots_lock);
+    rs->slots = g_array_new(false, true, sizeof(Slot));
+    rs->add = g_array_new(false, true, sizeof(MemoryRegionSection));
+    rs->del = g_array_new(false, true, sizeof(MemoryRegionSection));
+
+    if (ms->smp.max_cpus > MONITOR_MAX_CPUS) {
+        error_report("rootstock: a machine has at most %d CPUs",
+                     MONITOR_MAX_CPUS);
+        return -EINVAL;
+    }
+    if (rs->check && !strcmp(rs->check, "abi")) {
+        load_monitor(&err);
+        tell_check(err);
+    }
+    if (!load_monitor(&err) || !load_platform(&err) || !check_cpu(&err) ||
+        !open_platform(ms, &err)) {
+        if (rs->check) {
+            tell_check(err);
+        }
+        error_reportf_err(err, "rootstock: ");
+        return -EINVAL;
+    }
+    if (rs->check) {
+        tell_check(NULL);
+    }
+    error_setg(&blocker, "the Rootstock accelerator can't save a VM on "
+               "Windows");
+    if (migrate_add_blocker(&blocker, &err) < 0) {
+        error_reportf_err(err, "rootstock: ");
+        return -EINVAL;
+    }
+    rs->low = VirtualAlloc(NULL, LOW_SIZE + LOW_BLOCK, MEM_RESERVE,
+                           PAGE_READWRITE);
+    if (!rs->low) {
+        g_autofree char *why = windows_error();
+
+        error_report("rootstock: memory for the monitor: %s", why);
+        return -ENOMEM;
+    }
+    rs->low = QEMU_ALIGN_PTR_UP(rs->low, LOW_BLOCK);
+    /* All that this side writes to by itself; the rest comes when needed. */
+    low_need(0, AT_HEAP);
+    g_array_append_val(rs->slots, low);
+    qemu_add_exit_notifier(&notifier);
+    store_open(ms);
+    memory_listener_register(&rootstock_listener, &address_space_memory);
+    return 0;
+}
+
+@@rootstock_get_monitor@@
+
+@@rootstock_set_monitor@@
+
+@@rootstock_get_store@@
+
+@@rootstock_set_store@@
+
+@@rootstock_x0@@
+
+@@rootstock_store_size@@
+
+@@rootstock_set_check@@
+
+static void rootstock_accel_class_init(ObjectClass *oc, const void *data)
+{
+    AccelClass *ac = ACCEL_CLASS(oc);
+    /*
+     * macOS works through each report of the pointer in several processes. Of
+     * the 1000 a second of a fast mouse it draws no more than of 250.
+     */
+    static GlobalProperty compat[] = {
+        { "usb-vmapple-tablet", "move-hold-us", "4000" },
+    };
+
+    ac->name = "Rootstock";
+    ac->init_machine = rootstock_init_machine;
+    ac->allowed = &rootstock_allowed;
+    ac->compat_props = g_ptr_array_new();
+    compat_props_add(ac->compat_props, compat, G_N_ELEMENTS(compat));
+    object_class_property_add_str(oc, "monitor", rootstock_get_monitor,
+                                  rootstock_set_monitor);
+    object_class_property_set_description(oc, "monitor",
+        "The file of the monitor that translates the guest");
+    object_class_property_add_str(oc, "store", rootstock_get_store,
+                                  rootstock_set_store);
+    object_class_property_set_description(oc, "store",
+        "The file that keeps the VM's translated code, made if missing (by "
+        "default one by the machine's uuid in %ROOTSTOCK_STORE% or the user's "
+        "local data; empty: none)");
+    object_class_property_add(oc, "store-size", "size", &size_type_info,
+                              rootstock_store_size, rootstock_store_size,
+                              NULL, NULL);
+    object_class_property_set_description(oc, "store-size",
+        "The size that file does not grow past (by default 64G, or a tenth "
+        "of what its disk has free)");
+    object_class_property_add_str(oc, "check", NULL, rootstock_set_check);
+    object_class_property_set_description(oc, "check",
+        "Say in a sentence whether this host can run Rootstock (`on`), or "
+        "whether the monitor and this QEMU go together (`abi`), and end");
+    object_class_property_add(oc, "x-x0", "uint64", &uint64_type_info,
+                              NULL, rootstock_x0, NULL, NULL);
+    object_class_property_set_description(oc, "x-x0",
+        "X0 at the first ARM instruction, for the monitor's tests");
+}
+
+@@TYPES@@
+
+DEFINE_TYPES(rootstock_types)

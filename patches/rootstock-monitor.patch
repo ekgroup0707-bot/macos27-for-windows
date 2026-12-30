@@ -1,0 +1,473 @@
+diff --git a/crates/abi/include/monitor_abi.h b/crates/abi/include/monitor_abi.h
+index cc900c4..5ab611d 100644
+--- a/crates/abi/include/monitor_abi.h
++++ b/crates/abi/include/monitor_abi.h
+@@ -34,6 +34,9 @@
+ #define MONITOR_CPUS_IN_A_ROW 1
+ /* There as well: it needs no TSC deadline timer, if the boot has apic_hz. */
+ #define MONITOR_COUNTS 0x2000
++/* The same of a monitor that does without x2APIC mode where the CPU says
++ * that it has none: its local APICs stay in xAPIC mode, at 0xfee00000. */
++#define MONITOR_XAPIC 0x80000000
+ 
+ /*
+  * What the monitor asks for of its CPU at the start, and ends without, as cpuid says it in subleaf 0: name, leaf, register, bit.
+diff --git a/crates/abi/src/lib.rs b/crates/abi/src/lib.rs
+index 882cdb0..1d61d51 100644
+--- a/crates/abi/src/lib.rs
++++ b/crates/abi/src/lib.rs
+@@ -73,6 +73,8 @@ pub const CPUS_IN_A_ROW: u32 = 1;
+ 
+ /// In [`ImageHeader::own_cpus`]: the monitor can do without the CPU's TSC deadline timer, by [`Boot::apic_hz`]. One without this can't.
+ pub const COUNTS: u32 = 1 << 13;
++/// The same for a monitor that leaves a local APIC in xAPIC mode, at 0xfee00000, where the CPU says that it has no x2APIC.
++pub const XAPIC: u32 = 1 << 31;
+ 
+ /// A register that `cpuid` fills.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -102,6 +104,9 @@ const fn need(name: &'static str, leaf: u32, register: Register, bit: u32) -> Ne
+     }
+ }
+ 
++/// The one of [`NEEDS`] that a monitor with [`XAPIC`] does without.
++pub const X2APIC: &str = "x2APIC";
++
+ /// What the monitor asks for of its CPU at the start, and ends without. A VMM that says whether a host can run it goes by the same list. The timer of
+ /// [`Boot::apic_hz`] isn't in it: KVM says apart that it makes one for every CPU.
+ pub const NEEDS: [Need; 20] = [
+@@ -112,7 +117,7 @@ pub const NEEDS: [Need; 20] = [
+         Register::Edx,
+         8,
+     ),
+-    need("x2APIC", 0x1, Register::Ecx, 21),
++    need(X2APIC, 0x1, Register::Ecx, 21),
+     need("XSAVE", 0x1, Register::Ecx, 26),
+     need("CMPXCHG16B", 0x1, Register::Ecx, 13),
+     // What translated code counts on.
+diff --git a/crates/abi/tests/header.rs b/crates/abi/tests/header.rs
+index 5925305..577e4c1 100644
+--- a/crates/abi/tests/header.rs
++++ b/crates/abi/tests/header.rs
+@@ -89,6 +89,7 @@ fn the_header_has_the_same_numbers() {
+     assert_eq!(number("MONITOR_CPUS_BY_16"), abi::CPUS_BY_16.into());
+     assert_eq!(number("MONITOR_CPUS_IN_A_ROW"), abi::CPUS_IN_A_ROW.into());
+     assert_eq!(number("MONITOR_COUNTS"), abi::COUNTS.into());
++    assert_eq!(number("MONITOR_XAPIC"), abi::XAPIC.into());
+     assert_eq!(number("MONITOR_STATE_LEN"), abi::STATE_LEN);
+     assert!(C.contains("#define MONITOR_LOG_LEN (16384 - 496)") && abi::LOG_LEN == 16384 - 496);
+     for (name, call) in [
+diff --git a/crates/monitor/src/apic.rs b/crates/monitor/src/apic.rs
+index 2445586..4580d5b 100644
+--- a/crates/monitor/src/apic.rs
++++ b/crates/monitor/src/apic.rs
+@@ -1,6 +1,9 @@
+ //! The vCPU's local interrupt controller, in x2APIC mode: registers are MSRs, and no page of it is
+ //! mapped.
+ //!
++//! Where the machine's CPU says it has no such mode, as Windows may on a CPU of AMD's from before Zen 2, it stays in xAPIC mode: the same
++//! registers are words of a page of the machine's memory, 16 bytes apart, which is mapped then.
++//!
+ //! Where the CPU doesn't do the controller itself for a virtual machine, as most AMD CPUs in PCs, KVM does, and each
+ //! access leaves the machine for some 0.8 us. So the end of an interrupt is told in memory where KVM looks for it there
+ //! ([its documentation](https://docs.kernel.org/virt/kvm/x86/msr.html), under `MSR_KVM_EOI_EN`), and the timer is set
+@@ -17,6 +20,80 @@ use crate::hearing;
+ use crate::percpu::me;
+ use crate::x86::{self, MSR_APIC_BASE, MSR_TSC_DEADLINE, rdmsr, wrmsr};
+ 
++/// Where the registers are in the machine's memory in xAPIC mode, as after a reset. It is above [`abi::LOW_END`].
++pub(crate) const PAGE_AT: u64 = 0xfee0_0000;
++const _: () = assert!(PAGE_AT >= abi::LOW_END);
++/// Where that page is mapped, or 0 in x2APIC mode.
++static PAGE: AtomicU64 = AtomicU64::new(0);
++
++/// Whether the registers are to be reached in memory.
++pub(crate) fn in_memory() -> bool {
++    x86::cpuid(1, 0).ecx & 1 << 21 == 0
++}
++
++/// Says where the page of [`PAGE_AT`] is mapped. For the first vCPU, before any has its controller on.
++pub(crate) fn mapped(at: u64) {
++    PAGE.store(at, Relaxed);
++}
++
++/// Where the register that x2APIC mode has as the MSR `register` is in the page at `page`.
++const fn place(page: u64, register: u32) -> *mut u8 {
++    (page + (register as u64 - 0x800) * 16) as *mut u8
++}
++
++/// Writes a register of the controller's, by its number in x2APIC mode. [`COMMAND`] goes by [`command`].
++///
++/// # Safety
++/// It exists, takes the value, and nothing breaks by it.
++pub(crate) unsafe fn write(register: u32, value: u64) {
++    match PAGE.load(Relaxed) {
++        // SAFETY: the caller's.
++        0 => unsafe { wrmsr(register, value) },
++        // SAFETY: the caller's, and the page is mapped for good.
++        page => unsafe { x86::store(place(page, register), 4, value) },
++    }
++}
++
++/// Reads one.
++///
++/// # Safety
++/// It exists.
++unsafe fn read(register: u32) -> u64 {
++    match PAGE.load(Relaxed) {
++        // SAFETY: the caller's.
++        0 => unsafe { rdmsr(register) },
++        // SAFETY: the caller's, and the page is mapped for good.
++        page => unsafe { x86::load(place(page, register), 4) },
++    }
++}
++
++/// Sends an interrupt. The value is as in x2APIC mode, to one vCPU by its number or to all others.
++///
++/// # Safety
++/// The vector is one of ours.
++unsafe fn command(value: u64) {
++    let page = PAGE.load(Relaxed);
++    if page == 0 {
++        // SAFETY: the caller's.
++        return unsafe { wrmsr(COMMAND, value) };
++    }
++    // To whom is a word of its own, and the other one sends. No handler may send between the two.
++    let to = (value >> 32) << 24;
++    // SAFETY: the page is mapped for good, and the flags are as they were.
++    unsafe {
++        asm!(
++            "pushfq",
++            "cli",
++            "mov dword ptr [{at} + 0x10], {to:e}",
++            "mov dword ptr [{at}], {what:e}",
++            "popfq",
++            at = in(reg) place(page, COMMAND),
++            to = in(reg) to,
++            what = in(reg) value,
++        );
++    }
++}
++
+ /// Another vCPU wants something.
+ pub(crate) const REQUEST: u8 = 0xe1;
+ pub(crate) const TIMER: u8 = 0xe2;
+@@ -80,16 +157,26 @@ pub(crate) fn init() {
+     } else {
+         0
+     };
++    let on = if PAGE.load(Relaxed) == 0 {
++        base | 1 << 11 | 1 << 10
++    } else if base >> 12 << 12 == PAGE_AT {
++        base | 1 << 11
++    } else {
++        crate::log::crash(format_args!("the local APIC is at {base:#x}"))
++    };
++    if on != base {
++        // SAFETY: the VMM promises the controller, and the CPU says that it has the mode.
++        unsafe { wrmsr(MSR_APIC_BASE, on) };
++    }
+     for (register, value) in [
+-        (MSR_APIC_BASE, base | 1 << 11 | 1 << 10),
+         (TASK_PRIORITY, 0),
+         (SPURIOUS_VECTOR, 1 << 8 | u64::from(SPURIOUS)),
+         (TIMER_ENTRY, mode | u64::from(TIMER)),
+         (DIVIDE, BY_ONE),
+     ] {
+-        // SAFETY: the VMM promises the controller and x2APIC mode, which the first write turns on. The CPU has the
+-        // deadline timer if that is asked for; the vectors are ours and set up.
+-        unsafe { wrmsr(register, value) };
++        // SAFETY: the controller is on. The CPU has the deadline timer if that is asked for; the vectors are ours and
++        // set up.
++        unsafe { write(register, value) };
+     }
+ }
+ 
+@@ -126,24 +213,24 @@ pub(crate) fn end() {
+         return;
+     }
+     // SAFETY: the register takes 0 at any time.
+-    counts::exit(Exit::End, || unsafe { wrmsr(END, 0) });
++    counts::exit(Exit::End, || unsafe { write(END, 0) });
+ }
+ 
+ /// Interrupts vCPU `cpu` with `vector`. What was written before is seen by its handler.
+ pub(crate) fn send(cpu: u32, vector: u8) {
+     order();
+-    let command = u64::from(cpu) << 32 | 1 << 14 | u64::from(vector);
++    let what = u64::from(cpu) << 32 | 1 << 14 | u64::from(vector);
+     // SAFETY: a fixed interrupt on a vector of ours; a vCPU that isn't there gets none.
+     counts::sends(
+         kind(vector),
+         |other| other == cpu,
+-        || counts::exit(Exit::Send, || unsafe { wrmsr(COMMAND, command) }),
++        || counts::exit(Exit::Send, || unsafe { command(what) }),
+     );
+ }
+ 
+ /// The same for each of `cpus`, a bit each by number, with one exit for up to 16 of them: x2APIC mode
+ /// gives a vCPU the logical address of its number's group of 16, in the high half, and a bit below. Newer Intel CPUs send
+-/// one to a single vCPU without an exit, but only by its number.
++/// one to a single vCPU without an exit, but only by its number. xAPIC mode has no such addresses for more than 8, so each gets its own there.
+ pub(crate) fn send_set(cpus: u64, vector: u8) {
+     const LOGICAL: u64 = 1 << 11;
+     if cpus.count_ones() < 2 {
+@@ -152,6 +239,14 @@ pub(crate) fn send_set(cpus: u64, vector: u8) {
+         }
+         return;
+     }
++    if PAGE.load(Relaxed) != 0 {
++        let mut left = cpus;
++        while left != 0 {
++            send(left.trailing_zeros(), vector);
++            left &= left - 1;
++        }
++        return;
++    }
+     order();
+     let send = || {
+         for group in 0..4 {
+@@ -172,12 +267,12 @@ pub(crate) fn send_set(cpus: u64, vector: u8) {
+ pub(crate) fn send_others(vector: u8) {
+     const ALL_BUT_SELF: u64 = 3 << 18;
+     order();
+-    let command = ALL_BUT_SELF | 1 << 14 | u64::from(vector);
++    let what = ALL_BUT_SELF | 1 << 14 | u64::from(vector);
+     // SAFETY: as in `send`.
+     counts::sends(
+         kind(vector),
+         |_| true,
+-        || counts::exit(Exit::Send, || unsafe { wrmsr(COMMAND, command) }),
++        || counts::exit(Exit::Send, || unsafe { command(what) }),
+     );
+ }
+ 
+@@ -206,7 +301,7 @@ pub(crate) fn timer_waits() {
+     deadline(x86::rdtsc());
+     let (register, bit) = (WAITING + u32::from(TIMER) / 32, TIMER % 32);
+     // SAFETY: only reads which interrupts wait.
+-    while unsafe { rdmsr(register) } >> bit & 1 == 0 {
++    while unsafe { read(register) } >> bit & 1 == 0 {
+         core::hint::spin_loop();
+     }
+ }
+@@ -228,7 +323,7 @@ pub(crate) fn ticks(on: bool) {
+         (COUNT, count),
+     ] {
+         // SAFETY: the registers of the timer, whose vector is ours and set up.
+-        unsafe { wrmsr(register, value) };
++        unsafe { write(register, value) };
+     }
+     order();
+ }
+@@ -250,13 +345,13 @@ fn count_down(at: u64, rate: u64) {
+     let now = x86::rdtsc();
+     let counts = if at <= now { 0 } else { count(now, at, rate) };
+     // SAFETY: the register takes any value of 32 bits; 0 takes back what it was set to.
+-    counts::exit(Exit::Timer, || unsafe { wrmsr(COUNT, counts) });
++    counts::exit(Exit::Timer, || unsafe { write(COUNT, counts) });
+     // Windows has the shortest count take 100 us.
+     if at != 0 && counts == 0 {
+         order();
+-        let command = u64::from(me().number) << 32 | 1 << 14 | u64::from(TIMER);
++        let what = u64::from(me().number) << 32 | 1 << 14 | u64::from(TIMER);
+         // SAFETY: a fixed interrupt on a vector of ours, for this vCPU itself.
+-        counts::exit(Exit::Timer, || unsafe { wrmsr(COMMAND, command) });
++        counts::exit(Exit::Timer, || unsafe { command(what) });
+     }
+ }
+ 
+@@ -267,7 +362,7 @@ pub(crate) fn set_to() -> u64 {
+         return unsafe { rdmsr(MSR_TSC_DEADLINE) };
+     }
+     // SAFETY: the register can always be read.
+-    let left = unsafe { rdmsr(LEFT) };
++    let left = unsafe { read(LEFT) };
+     if left == 0 { 0 } else { me().timer.get() }
+ }
+ 
+diff --git a/crates/monitor/src/patience.rs b/crates/monitor/src/patience.rs
+index e352b95..7eb9375 100644
+--- a/crates/monitor/src/patience.rs
++++ b/crates/monitor/src/patience.rs
+@@ -613,9 +613,15 @@ impl Cpu for Own {
+         if boot().cpus == 1 {
+             return (0, 0);
+         }
+-        let least = boot().tsc_hz / 1_000_000 * 12;
++        let us = boot().tsc_hz / 1_000_000;
+         let (_, idle) = waits::name();
+-        (least, if idle { 16 * least } else { least })
++        // Windows takes 20 to 50 us to end a sleep. Watching for as long as that costs at most as much again as it saves.
++        match (waits::sleeps_end_late(), idle) {
++            (true, true) => (30 * us, 240 * us),
++            (true, false) => (30 * us, 60 * us),
++            (false, true) => (12 * us, 192 * us),
++            (false, false) => (12 * us, 12 * us),
++        }
+     }
+ 
+     fn moment(&self) -> u64 {
+diff --git a/crates/monitor/src/samples.rs b/crates/monitor/src/samples.rs
+index c93f30c..29a990f 100644
+--- a/crates/monitor/src/samples.rs
++++ b/crates/monitor/src/samples.rs
+@@ -251,7 +251,8 @@ fn listen() {
+     /// The local interrupt controller's entry for the counters.
+     const ENTRY: u32 = 0x834;
+     const NMI: u64 = 4 << 8;
+-    write([Some((ENTRY, NMI))]);
++    // SAFETY: the entry of the counters, whose vector stands.
++    unsafe { crate::apic::write(ENTRY, NMI) };
+ }
+ 
+ /// What a sample says: the place in the low bits, above it what that is, and in the top four bits the event.
+diff --git a/crates/monitor/src/start.rs b/crates/monitor/src/start.rs
+index 5218468..24dfca8 100644
+--- a/crates/monitor/src/start.rs
++++ b/crates/monitor/src/start.rs
+@@ -9,7 +9,7 @@
+     reason = "the image's own bounds and relocations are read as one table"
+ )]
+ use crate::layout::{GIB, LARGE, Layout, PAGE, RAM_END};
+-use crate::paging::{self, CONSTANTS, DATA, TEXT, map};
++use crate::paging::{self, CONSTANTS, DATA, TEXT, UNCACHED, map};
+ use crate::{
+     aes, apart, apic, code, counts, guest, heap, host, layout, log, own, patience, percpu, shares,
+     traps, vcpus, waits, x86,
+@@ -96,7 +96,7 @@ global_asm!(
+     crash = const abi::Call::Crash as u32,
+     stack = sym STACK,
+     version = const abi::VERSION,
+-    own = const own::WANTED | abi::FINDS_KVM | abi::LOOKS | abi::NUMBERS_CPUS | abi::COUNTS,
++    own = const own::WANTED | abi::FINDS_KVM | abi::LOOKS | abi::NUMBERS_CPUS | abi::COUNTS | abi::XAPIC,
+     stack_size = const STACK_SIZE,
+     first = sym first,
+     tables = sym TABLES,
+@@ -292,6 +292,9 @@ fn check(b: &Boot) {
+         ));
+     }
+     for need in abi::NEEDS {
++        if need.name == abi::X2APIC {
++            continue;
++        }
+         let all = x86::cpuid(need.leaf, 0);
+         let register = [all.eax, all.ebx, all.ecx, all.edx][need.register as usize];
+         if register >> need.bit & 1 == 0 {
+@@ -322,6 +325,12 @@ fn tables(b: &Boot, boot: u64, l: &Layout) -> Result<u64, paging::Error> {
+         // SAFETY: the tables are new, and the window is the monitor's alone.
+         unsafe { map(bare, l.own + at, at, len, DATA)? };
+     }
++    if apic::in_memory() {
++        let at = apic::PAGE_AT;
++        // SAFETY: as above; nothing else is there.
++        unsafe { map(bare, l.own + at, at, PAGE, DATA | UNCACHED)? };
++        apic::mapped(l.own + at);
++    }
+     let part = |of: *const u8| of as u64 - image();
+     let (constants, data) = (
+         part(&raw const CONSTANTS_START),
+diff --git a/crates/monitor/src/waits.rs b/crates/monitor/src/waits.rs
+index 86073c0..e87af69 100644
+--- a/crates/monitor/src/waits.rs
++++ b/crates/monitor/src/waits.rs
+@@ -7,7 +7,7 @@
+ //! it does ([`abi::Boot::mwait_leaves`]). To try it out instead was wrong now and then: on a full host the way out and back
+ //! takes as long as a wait.
+ use core::arch::naked_asm;
+-use core::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
++use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
+ 
+ use crate::start;
+ use crate::traps::Frame;
+@@ -18,6 +18,8 @@ const AMD: u8 = 1;
+ const INTEL: u8 = 2;
+ /// Which of them this CPU has, the same for all.
+ static KIND: AtomicU8 = AtomicU8::new(LOOP);
++/// Whether a sleep takes long to end here: see [`sleeps_end_late`].
++static LATE: AtomicBool = AtomicBool::new(false);
+ 
+ /// Looks which there are, once the vCPU takes exceptions.
+ pub(crate) fn init() {
+@@ -26,8 +28,10 @@ pub(crate) fn init() {
+     let (vendor, version) = (cpuid(0, 0), cpuid(1, 0).eax);
+     let amd = [vendor.ebx, vendor.edx, vendor.ecx]
+         == [*b"Auth", *b"enti", *b"cAMD"].map(u32::from_le_bytes);
++    let is_kvm = x86::kvm_features() != 0;
++    LATE.store(!is_kvm, Relaxed);
+     let kind = if amd && (version >> 8 & 0xf) + (version >> 20 & 0xff) >= 0x17 {
+-        if start::boot().mwait_leaves == 0 {
++        if start::boot().mwait_leaves == 0 || !is_kvm && amd_waits() {
+             AMD
+         } else {
+             LOOP
+@@ -43,6 +47,30 @@ pub(crate) fn init() {
+     }
+ }
+ 
++/// Whether `mwaitx` really waits here, for a platform that doesn't say. One that has it leave the machine goes on behind it
++/// after a microsecond or two, so nearly all of these waits end long before their time. If the platform's own work makes some of them
++/// last, or cuts some short, that is the smaller part. Where the CPU refuses the instruction it is passed over, which takes no time either.
++/// 48 waits of 20 us: a millisecond, once.
++fn amd_waits() -> bool {
++    const WAITS: u32 = 48;
++    let us = start::boot().tsc_hz / 1_000_000;
++    let word = AtomicU32::new(0);
++    let lasts = |_: &u32| {
++        let from = rdtsc();
++        // SAFETY: as in `until`.
++        unsafe { amd(word.as_ptr(), 0, 20 * us) };
++        let took = rdtsc() - from;
++        (15 * us..60 * us).contains(&took)
++    };
++    let lasted = (0..WAITS).filter(lasts).count();
++    lasted >= WAITS as usize * 3 / 4
++}
++
++/// Whether the platform takes 20 to 50 us to end a sleep, as Windows does, and not the few of KVM, which says who it is.
++pub(crate) fn sleeps_end_late() -> bool {
++    LATE.load(Relaxed)
++}
++
+ /// How the CPU waits, for the log, and whether it does nothing meanwhile.
+ pub(crate) fn name() -> (&'static str, bool) {
+     match KIND.load(Relaxed) {
+diff --git a/crates/run-vm/src/whp.rs b/crates/run-vm/src/whp.rs
+index 6f81023..15fef8f 100644
+--- a/crates/run-vm/src/whp.rs
++++ b/crates/run-vm/src/whp.rs
+@@ -56,6 +56,7 @@ const APIC_CLOCK: u32 = 0x1005;
+ const CPUID_RESULTS: u32 = 0x1004;
+ const APIC_MODE: u32 = 0x1005;
+ const CPUS: u32 = 0x1fff;
++const XAPIC: u32 = 1;
+ const X2APIC: u32 = 2;
+ const READ_WRITE_RUN: u32 = 7;
+ 
+@@ -188,7 +189,13 @@ impl Partition {
+         })?;
+         let partition = Partition(handle);
+         partition.set("the number of vCPUs", CPUS, &cpus)?;
+-        partition.set("the local APICs", APIC_MODE, &X2APIC)?;
++        // Where the platform gives no x2APIC, as the accelerator's `check=on` finds out: whoever starts this says so.
++        let old = std::env::var_os("ROOTSTOCK_APIC").is_some_and(|kind| kind == "xapic");
++        partition.set(
++            "the local APICs",
++            APIC_MODE,
++            if old { &XAPIC } else { &X2APIC },
++        )?;
+         // The platform doesn't say that the time-stamp counter has a constant rate, though this is the CPU's own.
+         const POWER: u32 = 0x8000_0007;
+         let own = std::arch::x86_64::__cpuid_count(POWER, 0);
+diff --git a/docs/windows.md b/docs/windows.md
+index a5dd040..4ce9e44 100644
+--- a/docs/windows.md
++++ b/docs/windows.md
+@@ -54,7 +54,7 @@ This is all that the monitor asks a CPU for at its start, and what Windows gives
+ | What the monitor asks for | Our i7-8700B | EPYC 7763 |
+ |---|---|---|
+ | The TSC deadline timer, or the rate of the other one | Yes | Only the rate, which the VMM passes on |
+-| x2APIC | Yes, if the VMM asks for it, as it does | The same |
++| x2APIC, or else a local APIC in xAPIC mode | Yes, if the VMM asks for it, as it does | The same |
+ | A time-stamp counter of constant rate | Not said to the machine, on either. The VMM says it from the host's own CPUID | The same |
+ | XSAVE, CMPXCHG16B, SSE4.2, POPCNT, PCLMULQDQ, AES, FMA, F16C, MOVBE, LZCNT, AVX2, BMI1, BMI2, FSGSBASE, SMEP, SMAP, NX, SYSCALL | Yes | Yes |
+ 

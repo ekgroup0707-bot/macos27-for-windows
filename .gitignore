@@ -1,0 +1,7 @@
+# 実行すると出る記録と、Releases のzipにだけ入る部品
+fast-log.txt
+macos27-report-*.txt
+/app/test/
+/app/qemu/
+/app/compare/
+/app/firmware/

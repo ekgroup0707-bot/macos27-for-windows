@@ -1,0 +1,10 @@
+prefix=${pcfiledir}/../..
+libdir=${prefix}/lib
+includedir=${prefix}/include
+
+Name: reims-vgpu
+Description: The host side of the reims-graphics device
+Version: 0.1.0
+Libs: -L${libdir} -lreims_vgpu
+Libs.private: -lm -lkernel32 -luser32 -lgdi32 -lwinmm -limm32 -lole32 -loleaut32 -lversion -luuid -ladvapi32 -lsetupapi -lshell32 -lntdll -luserenv -lws2_32 -ldbghelp -lsynchronization
+Cflags: -I${includedir}
