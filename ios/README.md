@@ -18,10 +18,10 @@ Mac が無くても、GitHub Actions の Mac でビルドして TestFlight で i
 | `ASC_KEY_P8` | `.p8` の中身を全部 (`-----BEGIN` の行から) |
 | `APPLE_TEAM_ID` | [メンバーシップの詳細](https://developer.apple.com/account#MembershipDetailsCard) のチーム ID (10文字) |
 
-5. `ipad-v1` のようなタグを付けると、ビルドして送る
+5. `testflight` ブランチに push すると、ビルドして送る
 6. App Store Connect の TestFlight で内部テストのグループを作り、自分を入れる。iPad の TestFlight アプリに出る
 
-`.p8` は人に渡さない。チャットや Issue にも貼らない。TestFlight のビルドは90日で切れるので、そのときは新しいタグでもう一度送る。
+`.p8` は人に渡さない。チャットや Issue にも貼らない。TestFlight のビルドは90日で切れるので、そのときはもう一度送る。
 
 ## 作りとテスト
 

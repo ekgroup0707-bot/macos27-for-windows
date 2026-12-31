@@ -1,6 +1,7 @@
 name: iPad アプリの動作テスト
 on:
   push:
+    branches-ignore: [testflight]
     paths: ['ios/**', 'ipad/**', 'tests/ios-e2e.sh', '.github/workflows/ipad-test.yml']
 permissions:
   contents: read

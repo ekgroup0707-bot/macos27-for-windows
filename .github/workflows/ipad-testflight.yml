@@ -1,9 +1,9 @@
 name: iPad アプリを TestFlight に送る
-# 手で動かすか、ipad-v で始まるタグを付けたときだけ。手順は ios/README.md
+# 手で動かすか、testflight ブランチに push したときだけ。手順は ios/README.md
 on:
   workflow_dispatch:
   push:
-    tags: ['ipad-v*']
+    branches: [testflight]
 permissions:
   contents: read
 jobs:
