@@ -24,7 +24,9 @@ final class RemoteTests: XCTestCase {
         let screen = app.descendants(matching: .any)["screen"].firstMatch
         XCTAssertTrue(screen.waitForExistence(timeout: 30))
         let note = app.staticTexts["note"]
-        XCTAssertTrue(note.waitForNonExistence(timeout: 20), "つながらない")
+        let online = note.waitForNonExistence(timeout: 20)
+        try XCUIScreen.main.screenshot().pngRepresentation.write(to: URL(fileURLWithPath: "/tmp/vm27-e2e/start.png"))
+        guard online else { return XCTFail("つながらない: \(note.label)") }
         Thread.sleep(forTimeInterval: 2)
         _ = since()
         let at = { (x: Double, y: Double) in screen.coordinate(withNormalizedOffset: CGVector(dx: x, dy: y)) }

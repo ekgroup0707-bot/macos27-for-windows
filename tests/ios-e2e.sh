@@ -15,5 +15,20 @@ printf 'http://127.0.0.1:27127/?k=%s#f=%s&h=' "$K" "$F" > $D/link
 ID=$(xcrun simctl list devices available -j | python3 -c "
 import json,sys
 d=[(r,x) for r,l in json.load(sys.stdin)['devices'].items() if 'iOS' in r for x in l if 'iPad' in x['name']]
-print(sorted(d,key=lambda t:(t[0],t[1]['name']))[-1][1]['udid'])")
-xcodebuild test -project ios/VM27Remote.xcodeproj -scheme VM27Remote -destination "id=$ID" -derivedDataPath $D/dd -resultBundlePath $D/result.xcresult CODE_SIGNING_ALLOWED=NO -quiet
+print(sorted(d,key=lambda t:(t[0],'Pro' in t[1]['name'],t[1]['name']))[-1][1]['udid'])")
+xcrun simctl bootstatus "$ID" -b
+# 鍵をしまうキーチェーンは署名が無いと使えないので、シミュレーター用の署名は切らない
+code=0
+xcodebuild test -project ios/VM27Remote.xcodeproj -scheme VM27Remote -destination "id=$ID" -derivedDataPath $D/dd -resultBundlePath $D/result.xcresult -parallel-testing-enabled NO -quiet || code=$?
+xcrun xcresulttool get test-results tests --path $D/result.xcresult | python3 -c "
+import json,sys
+def go(n):
+    if n.get('nodeType') in ('Test Case','Failure Message'): print(n['nodeType'],'|',n.get('result',''),'|',n['name'][:1800])
+    for c in n.get('children',[]): go(c)
+for n in json.load(sys.stdin)['testNodes']: go(n)"
+echo "---- PC 側の記録"; cat $D/state/ipad.log
+for f in $D/*.png; do    # 記録だけで画面を見られるように、小さくして文字で出す
+  [ -e "$f" ] || continue
+  sips -Z 900 -s format jpeg -s formatOptions 60 "$f" --out "$f.jpg" >/dev/null && echo "SHOT $(basename "$f") $(base64 -i "$f.jpg" | tr -d '\n')"
+done
+exit $code

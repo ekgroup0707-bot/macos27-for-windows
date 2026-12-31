@@ -7,18 +7,11 @@ permissions:
 jobs:
   test:
     runs-on: xcode-27
-    timeout-minutes: 40
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - run: HOMEBREW_NO_AUTO_UPDATE=1 brew install qemu go
       - run: tests/ios-e2e.sh
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: shots
-          path: |
-            /tmp/vm27-e2e/*.png
-            /tmp/vm27-e2e/trace
   archive: # TestFlight 用と同じ形で、署名なしで作れるか
     runs-on: xcode-27
     timeout-minutes: 20
