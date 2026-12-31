@@ -63,12 +63,26 @@ type qmp struct {
 	r *bufio.Reader
 }
 
-func (v *VM) connect() (*qmp, error) {
+// QEMU があいさつを返さないまま止まることがまれにある。まだ何も送っていないので、早めにあきらめてつなぎ直す
+var patience = []time.Duration{1500 * time.Millisecond, 3 * time.Second, 8 * time.Second}
+
+func (v *VM) connect() (q *qmp, err error) {
+	for _, d := range patience {
+		q, err = v.greet(d)
+		var n net.Error
+		if err == nil || !errors.As(err, &n) || !n.Timeout() {
+			break
+		}
+	}
+	return q, err
+}
+
+func (v *VM) greet(wait time.Duration) (*qmp, error) {
 	c, err := net.DialTimeout("unix", v.path(), 3*time.Second)
 	if err != nil {
 		return nil, err
 	}
-	c.SetDeadline(time.Now().Add(8 * time.Second))
+	c.SetDeadline(time.Now().Add(wait))
 	q := &qmp{c, bufio.NewReader(c)}
 	if _, err := q.r.ReadBytes('\n'); err != nil { // あいさつ
 		c.Close()
@@ -78,6 +92,7 @@ func (v *VM) connect() (*qmp, error) {
 		c.Close()
 		return nil, err
 	}
+	c.SetDeadline(time.Now().Add(8 * time.Second)) // ここからが本番の命令
 	return q, nil
 }
 

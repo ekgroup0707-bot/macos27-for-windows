@@ -23,7 +23,8 @@ final class RemoteTests: XCTestCase {
     }
 
     // 届くまで最大10秒待つ。かかった時間は times に残す (遅いのか、消えたのかを分ける)
-    func arrives(_ pattern: String, _ what: String) {
+    @discardableResult
+    func arrives(_ pattern: String, _ what: String) -> String {
         let start = Date()
         var s = ""
         repeat {
@@ -33,7 +34,9 @@ final class RemoteTests: XCTestCase {
         times += String(format: "%@: %.1f 秒\n", what, Date().timeIntervalSince(start))
         try? times.write(toFile: "/tmp/vm27-e2e/times", atomically: true, encoding: .utf8)
         has(s, pattern, what)
+        let from = mark
         _ = since()
+        return events().dropFirst(from).joined(separator: "|")
     }
 
     func testRemote() throws {
@@ -56,8 +59,7 @@ final class RemoteTests: XCTestCase {
         at(0.5, 0.5).press(forDuration: 0.8)
         arrives("right, down 1.*right, down 0", "長押しは右クリック")
         at(0.5, 0.6).press(forDuration: 0.01, thenDragTo: at(0.5, 0.4), withVelocity: .fast, thenHoldForDuration: 0)
-        var s = since()
-        has(s, "wheel-up", "なぞるとスクロール")
+        var s = arrives("wheel-up", "なぞるとスクロール")
         XCTAssertFalse(s.contains("left") || s.contains("right"), s)
         at(0.3, 0.4).press(forDuration: 0.7, thenDragTo: at(0.6, 0.4))
         arrives("left, down 1.*axis x.*axis x.*left, down 0", "長押しして動かすとドラッグ")
@@ -71,8 +73,7 @@ final class RemoteTests: XCTestCase {
         arrives("shift, down 1.*esc, down 1.*esc, down 0.*shift, down 0.*left, down 1", "⇧ は次の1回だけ")
         app.buttons["mode"].tap()
         at(0.4, 0.5).press(forDuration: 0.01, thenDragTo: at(0.6, 0.5))
-        s = since()
-        has(s, "axis x", "パッドは矢印を動かす")
+        s = arrives("axis x", "パッドは矢印を動かす")
         XCTAssertFalse(s.contains("down 1"), s)
         app.buttons["mode"].tap()
         app.buttons["kbd"].tap()
