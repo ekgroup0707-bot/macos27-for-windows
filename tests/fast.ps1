@@ -11,6 +11,10 @@ $b = [IO.File]::ReadAllBytes((Resolve-Path $tool)); Check "UTF-8 BOM あり" ($b
 $tmp = Join-Path ([IO.Path]::GetTempPath()) "fast-test-$PID"; $env:LOCALAPPDATA = $tmp; $env:FAKE = $tmp
 . $tool
 function Unblock-File { }
+$script:ipad = $false; function Test-Ipad { $script:ipad }
+function Enable-Ipad { Add-Content "$tmp/calls" "ipad-on"; $script:ipad = $true }
+function Copy-Ipad { }
+function Start-Ipad([bool]$show) { Add-Content "$tmp/calls" "ipad-go $show"; if ($script:ipadBad) { throw "だめ" } }
 $FastRoot = Join-Path $tmp "kit"; $FastLog = Join-Path $FastRoot "fast-log.txt"
 $new = "reims-vgpu 2026-12-30.383581f`ncommitted 2026-12-30T05:05:21Z`nvendor/qemu 7747a17a7e39b273985efc0d8038f3c56d4a2ec4 https://x"
 $old = "reims-vgpu 2026-12-29.18e7a27`ncommitted 2026-12-29T06:13:48Z`nvendor/qemu 907c2231 https://x"
@@ -122,10 +126,14 @@ function Reset-New($code, $serial) {
     New-Item -ItemType Directory "$tmp/kept" | Out-Null; Move-Item $EngineDir "$tmp/kept/engine"; $script:pc = New-Tiger; $script:mem = M 7000 4700; $script:platform = "ok"; $script:answer = "y"
 }
 Reset-New 0 $fine; $ok = Run "start"; $t = Get-Content "$tmp/out" -Raw
-Check "新しいPC: 導入、VM作成、起動まで1回で進む" ($ok -and (((Calls) -replace " .*") -match "^(install|ask|create|start)$" -join ",") -eq "install,ask,create,start")
+Check "新しいPC: 導入、iPad、VM作成、起動まで1回で進む" ($ok -and (((Calls) -replace " .*") -match "^(install|ask|ipad-on|ipad-go|create|start)$" -join ",") -eq "install,ask,ipad-on,ask,create,ipad-go,start")
+Check "初めてのときは QR コードを出す" ((Calls) -contains "ipad-go True")
 Check "新しいPC: 速い QEMU で作り、メモリは4GB" ((Calls) -match "^create macos27 --ipsw 27 --cpus 4 --memory 4G .*\[.*fast-qemu")
 Check "新しいPC: CPUとGPUは OK、メモリは注意" ($t -match "\[OK\] CPU: 11th" -and $t -match "\[OK\] GPUドライバ: Intel" -and $t -match "\[注意\] メモリ")
 Check "新しいPC: 8GBの注意を出し、遅いとは言わない" ($t -match "7.7GB なので" -and $t -notmatch "TCG での動作")
+Remove-Item "$tmp/calls"; $script:mem = M 7000 4700; $ok = Run "start"; Check "次からは聞かず、QR コードも出さずに動かす" ($ok -and -not ((Calls) -match "^ask") -and (Calls) -contains "ipad-go False")
+Remove-Item "$tmp/calls"; $script:ipadBad = $true; $ok = Run "start"; $script:ipadBad = $false; Check "iPad 用のアプリが動かなくても macOS は起動する" ($ok -and (Calls)[-1] -match "^start macos27")
+$script:ipad = $false
 Reset-New 1 $fine; $ok = Run "start"; Check "新しいPC: 確認1が NG ならダウンロードしない" (-not $ok -and -not ((Calls) -match "^create"))
 Reset-New 0 $fine; $script:answer = "n"; $ok = Run "start"; Check "新しいPC: 断ればダウンロードしない" (-not $ok -and -not ((Calls) -match "^create"))
 Reset-New 0 $fine; $script:pc.FreeGB = 30; $ok = Run "start"; Check "新しいPC: 空きが足りなければ何も入れない" (-not $ok -and -not (Calls))

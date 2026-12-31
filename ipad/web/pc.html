@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="ja"><meta charset="utf-8"><title>iPad で macOS 27 を操作する</title>
+<style>
+:root{color-scheme:light dark}
+body{font:16px/1.7 "Yu Gothic UI","Meiryo",sans-serif;max-width:760px;margin:2em auto;padding:0 1em}
+h1{font-size:1.5em}
+.row{display:flex;gap:2em;flex-wrap:wrap;align-items:flex-start}
+#qr{width:260px;height:260px;background:#fff;border-radius:12px;padding:8px;image-rendering:pixelated}
+ol{flex:1;min-width:280px;padding-left:1.4em;margin:0}li{margin-bottom:.6em}
+#state{padding:.7em 1em;border-radius:10px;background:#8882;margin:1.2em 0}
+code{word-break:break-all;font-size:.85em}
+button,select{font:inherit;padding:.4em 1em;border-radius:8px;border:1px solid #8888;background:#8882;color:inherit}
+small{opacity:.8}
+</style>
+<h1>iPad で macOS 27 を操作する</h1>
+<div class="row">
+<img id="qr" alt="iPad で読み取る QR コード">
+<ol>
+<li>iPad を、この PC と同じ Wi-Fi につなぐ</li>
+<li>iPad の <b>VM27 Remote</b> アプリを開いて、この QR コードを読み取る。1回だけでいい</li>
+<li>アプリが無いときは、iPad のカメラで読み取って Safari で開き、共有ボタン → <b>ホーム画面に追加</b></li>
+</ol>
+</div>
+<div id="state">確認中…</div>
+<p id="pick" hidden>つながらないときは別のアドレスを試して: <select id="links"></select></p>
+<p><code id="url"></code></p>
+<p><button id="new">リンクを作り直す</button> <button id="quit">このアプリを終わる</button></p>
+<p><small>リンクを知っている人は macOS を操作できる。人に見せないで。アプリの通信は暗号化される。Safari で使うときは暗号化されないので、家の Wi-Fi だけで使って。</small></p>
+<script>
+const $=i=>document.getElementById(i);let shown="",links=[];
+function draw(){const u=links[$("links").selectedIndex]||links[0];if(!u){$("url").textContent="この PC がネットにつながっていない";return}
+ if(u!==shown){shown=u;$("qr").src="/pc/qr?u="+encodeURIComponent(u);$("url").textContent=u}}
+async function look(){try{const s=await(await fetch("/pc/state")).json();
+ if(String(s.links)!==String(links)){links=s.links||[];$("links").replaceChildren(...links.map(u=>new Option(new URL(u).hostname)));$("pick").hidden=links.length<2;draw()}
+ $("state").textContent=({running:"macOS は動いてる",paused:"macOS は一時停止中",off:"macOS はまだ動いてない (Fast-macOS27.cmd で起動して)"})[s.vm]+" ・ "+(s.ipads?"iPad とつながってる":"iPad を待ってる")+" ・ macOS の中の補助: "+(s.mac?"あり":"なし");
+}catch{$("state").textContent="アプリが止まってる。iPad-Remote.cmd をもう一度開いて"}}
+$("links").onchange=draw;
+const post=p=>fetch(p,{method:"POST",headers:{"X-PC":"1"}});
+$("new").onclick=async()=>{await post("/pc/new");look()};
+$("quit").onclick=async()=>{await post("/pc/quit");setTimeout(look,900)};
+look();setInterval(look,2000);
+</script></html>

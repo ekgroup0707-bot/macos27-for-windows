@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><title>macOS 27</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black"><meta name="apple-mobile-web-app-title" content="macOS 27">
+<link rel="apple-touch-icon" href="/icon.png"><link rel="manifest" href="/app.webmanifest?k={{KEY}}">
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:#000;color:#eee;overflow:hidden;overscroll-behavior:none;position:fixed;inset:0;
+ font:15px/1.5 -apple-system,"Hiragino Sans",sans-serif;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;touch-action:none}
+#stage{position:absolute;left:env(safe-area-inset-left);right:env(safe-area-inset-right);top:env(safe-area-inset-top);overflow:hidden;cursor:none}
+#screen{position:absolute;left:0;top:0;transform-origin:0 0}
+#dot,#ring{position:absolute;pointer-events:none;left:0;top:0}
+#dot{width:18px;height:24px;filter:drop-shadow(0 0 1.5px #000)}
+#ring{width:72px;height:72px;margin:-36px;border:4px solid #ffb02e;border-radius:50%;opacity:0;transition:opacity .15s}
+#ring.on{opacity:.9}
+#bar{position:absolute;left:0;right:0;bottom:0;display:flex;gap:6px;overflow-x:auto;touch-action:pan-x;background:#1b1c20;
+ padding:6px max(8px,env(safe-area-inset-right)) calc(6px + env(safe-area-inset-bottom)) max(8px,env(safe-area-inset-left));scrollbar-width:none}
+#bar::-webkit-scrollbar{display:none}
+button{font:inherit;color:#eee;background:#34363d;border:0;border-radius:9px;min-width:42px;height:40px;padding:0 10px;white-space:nowrap;flex:none}
+button.on{background:#0a6cff}button.lock{background:#0a6cff;box-shadow:inset 0 0 0 2px #fff}
+button:active{opacity:.6}
+.gap{flex:1 0 4px}
+#note{position:absolute;left:50%;top:40%;transform:translate(-50%,-50%);background:#1b1c20ee;padding:16px 22px;border-radius:14px;text-align:center;max-width:80%;pointer-events:none}
+#toast{position:absolute;left:50%;top:calc(18px + env(safe-area-inset-top));transform:translateX(-50%);background:#1b1c20f2;padding:10px 16px;border-radius:12px;max-width:85%;pointer-events:none}
+.panel{position:absolute;left:50%;top:calc(20px + env(safe-area-inset-top));transform:translateX(-50%);width:min(620px,94%);max-height:80%;overflow:auto;background:#1b1c20;border:1px solid #444;border-radius:16px;padding:16px;touch-action:auto}
+.panel h2{margin:0 0 8px;font-size:17px}.panel p{margin:8px 0}.panel td{padding:4px 12px 4px 0;vertical-align:top}
+.panel .row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.panel textarea{width:100%;height:110px;font:16px/1.5 inherit;color:#eee;background:#000;border:1px solid #555;border-radius:9px;padding:8px;-webkit-user-select:text;user-select:text}
+.panel code{display:block;word-break:break-all;background:#000;border-radius:9px;padding:8px;-webkit-user-select:text;user-select:text}
+[hidden]{display:none!important}
+#type{position:absolute;left:0;top:0;width:2px;height:2px;opacity:.01;border:0;padding:0;font-size:16px;resize:none;background:transparent;color:transparent;caret-color:transparent}
+</style></head><body>
+<div id="stage"><canvas id="screen" width="1280" height="720"></canvas>
+<svg id="dot" viewBox="0 0 18 24" hidden><path d="M1 1v18l4.6-4.2 3 7.2 3.4-1.4-3-7L15.5 13z" fill="#fff" stroke="#000" stroke-width="1.3"/></svg>
+<div id="ring"></div></div>
+<textarea id="type" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="文字入力"></textarea>
+<div id="note">つないでる…</div><div id="toast" hidden></div>
+<div id="bar">
+<button id="kbd">⌨︎ キーボード</button><button id="mode">👆 タッチ</button><button id="right">右クリック</button>
+<button data-mod="meta_l">⌘</button><button data-mod="alt">⌥</button><button data-mod="ctrl">⌃</button><button data-mod="shift">⇧</button>
+<button data-key="esc">esc</button><button data-key="tab">tab</button>
+<button data-key="lang2">英数</button><button data-key="lang1">かな</button>
+<button data-key="left">←</button><button data-key="up">↑</button><button data-key="down">↓</button><button data-key="right">→</button>
+<button data-key="spc" data-with="meta_l">検索</button><button data-key="tab" data-with="meta_l">切替</button>
+<span class="gap"></span><button id="text">コピペ</button><button id="fit" hidden>全体</button><button id="help">?</button>
+</div>
+<div class="panel" id="textPanel" hidden><h2>文字とコピペ</h2>
+<textarea id="box" placeholder="ここに書くか、長押しでペースト"></textarea>
+<div class="row"><button id="send">macOS に入れる</button><button id="copy">macOS の選んだ文字をここへ</button><button id="take">iPad にコピー</button><button data-close>閉じる</button></div>
+<p id="macState"></p></div>
+<div class="panel" id="macPanel" hidden><h2>macOS の中の補助を入れる</h2>
+<p>日本語をそのまま入れるのとコピペに必要。英数字だけなら要らない。macOS の初期設定が終わって、デスクトップが出てからやって。</p>
+<p>1. ターミナルを開く。ウインドウが出て、文字を打てるようになるまで待つ。</p>
+<div class="row"><button id="term">ターミナルを開く</button></div>
+<p>2. ターミナルが前に出ている状態で押すと、下の1行を自動で打つ。</p>
+<div class="row"><button id="install">補助を入れる</button><button data-close>閉じる</button></div>
+<p>記号が違う文字で出たら、macOS のキーボードを U.S. か ABC にしてやり直すか、下の行を手で打って。</p><code id="line"></code></div>
+<div class="panel" id="helpPanel" hidden><h2>使い方</h2><table>
+<tr><td colspan="2"><b>👆 タッチ</b></td></tr>
+<tr><td>タップ</td><td>クリック (2回でダブルクリック)</td></tr>
+<tr><td>なぞる</td><td>スクロール</td></tr>
+<tr><td>長押ししてから動かす</td><td>ドラッグ (ウインドウの移動、文字の選択)</td></tr>
+<tr><td>長押しして離す</td><td>右クリック</td></tr>
+<tr><td>2本指</td><td>画面の拡大と移動</td></tr>
+<tr><td colspan="2"><b>🖱 トラックパッド</b></td></tr>
+<tr><td>なぞる / タップ</td><td>矢印を動かす / クリック</td></tr>
+<tr><td>タップしてすぐなぞる</td><td>ドラッグ</td></tr>
+<tr><td>2本指でなぞる / タップ</td><td>スクロール / 右クリック</td></tr>
+<tr><td colspan="2"><b>つないだ機器</b></td></tr>
+<tr><td>Apple Pencil、マウス</td><td>そのままマウスとして動く</td></tr>
+<tr><td>キーボード</td><td>そのまま使える。⌘Space など iPad が使う組み合わせは、下のボタンで</td></tr>
+</table><p>⌘ ⌥ ⌃ ⇧ は1回押すと次の1回だけ、2回押すと押しっぱなし。</p><div class="row"><button id="openMac">macOS の中の補助を入れる</button><button data-close>閉じる</button></div></div>
+<script>
+"use strict";
+const $=i=>document.getElementById(i),KEY="{{KEY}}",HOST="{{HOST}}",PORT="{{PORT}}";
+const stage=$("stage"),cv=$("screen"),g=cv.getContext("2d",{alpha:false}),type=$("type");
+
+// PC のアドレスが変わっても使えるように、名前でつながるならそっちへ移る
+if(HOST&&/^\d+\.\d+\.\d+\.\d+$/.test(location.hostname)&&location.hostname!=="127.0.0.1"){
+ const c=new AbortController();setTimeout(()=>c.abort(),4000);
+ fetch(`http://${HOST}:${PORT}/ping`,{signal:c.signal}).then(r=>r.text()).then(t=>{if(t==="macos27-ipad")location.replace(`http://${HOST}:${PORT}/?k=${KEY}`)}).catch(()=>{});
+}
+
+// ---- 通信
+let ws,vm="",mac=false,heard=0,online=false;
+const tx=m=>{if(ws&&ws.readyState===1)ws.send(JSON.stringify(m))};
+function note(){const t=!online?"PC につないでる…\nPC で iPad-Remote.cmd が動いているか、同じ Wi-Fi かを確認して":vm==="off"?"macOS がまだ動いてない\nPC で Fast-macOS27.cmd を開いて":vm==="paused"?"macOS は一時停止中":"";
+ $("note").innerText=t;$("note").hidden=!t}
+function connect(){
+ const s=ws=new WebSocket(`ws://${location.host}/ws?k=${KEY}`);s.binaryType="arraybuffer";heard=Date.now();
+ s.onopen=()=>{online=true;note()};
+ s.onmessage=e=>{heard=Date.now();if(typeof e.data==="string")hear(JSON.parse(e.data));else chain=chain.then(()=>draw(e.data,s)).catch(()=>{})};
+ s.onclose=()=>{if(ws!==s)return;ws=null;online=false;note();setTimeout(()=>{if(!ws)connect()},1500)};
+}
+setInterval(()=>{if(ws&&Date.now()-heard>12000){const s=ws;ws=null;online=false;s.close();note();connect()}},3000);
+let chain=Promise.resolve();
+function hear(m){
+ if(m.t==="vm"){vm=m.s;note()}
+ else if(m.t==="mac"){mac=m.on;macText();if(mac&&!$("macPanel").hidden){$("macPanel").hidden=true;toast("補助が入った。日本語とコピペが使える")}}
+ else if(m.t==="clip"){$("box").value=m.s;show("textPanel");toast("macOS の文字を受け取った")}
+ else if(m.t==="needmac"){tx({t:"macline"});show("macPanel")}
+ else if(m.t==="macline")$("line").textContent=m.s;
+ else if(m.t==="toast")toast(m.s);
+}
+async function draw(buf,s){
+ const d=new DataView(buf),seq=d.getUint32(1,true),w=d.getUint16(5,true),h=d.getUint16(7,true),n=d.getUint16(9,true);
+ let at=11;const list=[];
+ for(let i=0;i<n;i++){const r=[0,2,4,6].map(o=>d.getUint16(at+o,true)),len=d.getUint32(at+8,true);at+=12;
+  list.push(createImageBitmap(new Blob([new Uint8Array(buf,at,len)],{type:"image/jpeg"})).then(b=>[b,r]));at+=len}
+ try{const got=await Promise.all(list);
+  if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h;layout()}
+  for(const[b,r]of got){g.drawImage(b,r[0],r[1]);b.close()}}
+ finally{if(s.readyState===1)s.send(JSON.stringify({t:"ack",seq}))}
+}
+let toastT;function toast(s){$("toast").textContent=s;$("toast").hidden=false;clearTimeout(toastT);toastT=setTimeout(()=>$("toast").hidden=true,3500)}
+
+// ---- 表示。view は拡大率と位置
+let base=1,zoom=1,ox=0,oy=0,W=0,H=0,cur={x:.5,y:.5};
+function layout(){
+ const vv=window.visualViewport,full=vv?vv.height+vv.offsetTop:innerHeight,bar=$("bar");
+ bar.style.bottom=Math.max(0,innerHeight-full)+"px";
+ const top=stage.offsetTop;stage.style.height=Math.max(50,full-bar.offsetHeight-top)+"px";
+ W=stage.clientWidth;H=stage.clientHeight;base=Math.min(W/cv.width,H/cv.height);place()}
+function place(){
+ zoom=Math.min(6,Math.max(1,zoom));const s=base*zoom,w=cv.width*s,h=cv.height*s;
+ ox=w<=W?(W-w)/2:Math.min(0,Math.max(W-w,ox));oy=h<=H?(H-h)/2:Math.min(0,Math.max(H-h,oy));
+ cv.style.transform=`translate(${ox}px,${oy}px) scale(${s})`;$("fit").hidden=zoom===1;arrow()}
+function arrow(){const s=base*zoom;$("dot").style.transform=`translate(${ox+cur.x*cv.width*s}px,${oy+cur.y*cv.height*s}px)`}
+const clamp=v=>Math.min(1,Math.max(0,v));
+function spot(e){const r=stage.getBoundingClientRect(),s=base*zoom;return{x:clamp((e.clientX-r.left-ox)/(cv.width*s)),y:clamp((e.clientY-r.top-oy)/(cv.height*s))}}
+function follow(){ // 拡大中は矢印が見えるように動かす
+ const s=base*zoom,x=ox+cur.x*cv.width*s,y=oy+cur.y*cv.height*s,m=40;
+ if(x<m)ox+=m-x;if(x>W-m)ox-=x-W+m;if(y<m)oy+=m-y;if(y>H-m)oy-=y-H+m;place()}
+addEventListener("resize",layout);if(window.visualViewport)for(const e of["resize","scroll"])visualViewport.addEventListener(e,()=>{scrollTo(0,0);layout()});
+
+// ---- 修飾キー。1 は次の1回だけ、2 は押しっぱなし
+const mods={meta_l:0,alt:0,ctrl:0,shift:0};
+const held=()=>Object.keys(mods).filter(m=>mods[m]);
+function paintMods(){for(const b of document.querySelectorAll("[data-mod]")){const v=mods[b.dataset.mod];b.className=v===2?"lock":v?"on":""}}
+function spent(){for(const m in mods)if(mods[m]===1)mods[m]=0;paintMods()}
+const tap=(k,extra=[])=>{tx({t:"tap",k,mods:[...new Set([...held(),...extra])]});spent()};
+
+// ---- マウスのボタン
+let nextRight=false,pressed=null,lastMove=0,pending=null;
+function setRight(v){nextRight=v;$("right").className=v?"on":""}
+function press(b,p){cur=p;arrow();flush();if(pressed)release();pressed={b,mods:held()};for(const k of pressed.mods)tx({t:"k",k,d:true});tx({t:"b",b,d:true,...p})}
+function release(p){if(!pressed)return;flush();const q=pressed;pressed=null;if(p){cur=p;arrow()}tx({t:"b",b:q.b,d:false,...cur});for(const k of q.mods)tx({t:"k",k,d:false});spent()}
+function click(p,b="left"){if(nextRight){b="right";setRight(false)}move(p,true);press(b,p);setTimeout(()=>release(),50)}
+function flush(){clearTimeout(pending);pending=null}
+function move(p,now){cur=p;arrow();const w=16-(performance.now()-lastMove);
+ const go=()=>{pending=null;lastMove=performance.now();tx({t:"m",...cur})};
+ if(now||w<=0){flush();go()}else if(!pending)pending=setTimeout(go,w)}
+// macOS の「ナチュラル」なスクロール: 指を上へ動かすと、下の続きが出る (wheel-up がその向き)
+let wheel=0;const STEP=26;
+function scroll(dy){wheel+=dy;const n=Math.trunc(wheel/STEP);if(n){wheel-=n*STEP;tx({t:"w",n,...cur})}}
+
+// ---- 指
+let pad=false;try{pad=localStorage.pad==="1"}catch{}
+function setMode(v){pad=v;try{localStorage.pad=v?"1":"0"}catch{}$("mode").textContent=v?"🖱 パッド":"👆 タッチ";$("dot").toggleAttribute("hidden",!v)}
+const fingers=new Map();let one=null,two=null,lastTap=0;
+const ring=(e,on)=>{const r=stage.getBoundingClientRect();if(e)$("ring").style.transform=`translate(${e.clientX-r.left}px,${e.clientY-r.top}px)`;$("ring").className=on?"on":""};
+const mid=()=>{const[a,b]=[...fingers.values()];return{clientX:(a.clientX+b.clientX)/2,clientY:(a.clientY+b.clientY)/2,d:Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY)}};
+stage.addEventListener("pointerdown",e=>{
+ e.preventDefault();closePanels();try{stage.setPointerCapture(e.pointerId)}catch{}
+ if(e.pointerType!=="touch"){$("dot").toggleAttribute("hidden",e.pointerType!=="mouse"&&!pad);
+  const b=e.button===2||nextRight?"right":e.button===1?"middle":"left";setRight(false);press(b,spot(e));return}
+ fingers.set(e.pointerId,e);
+ if(fingers.size===1){
+  one={id:e.pointerId,x:e.clientX,y:e.clientY,lx:e.clientX,ly:e.clientY,at:performance.now(),what:"",from:spot(e)};
+  if(pad){if(performance.now()-lastTap<280)one.again=true}
+  else one.timer=setTimeout(()=>{if(one&&!one.what){one.what="hold";ring(e,true);if(navigator.vibrate)navigator.vibrate(10)}},420);
+ }else if(fingers.size===2){
+  if(one){clearTimeout(one.timer);ring(null,false);if(one.what==="drag")release();one=null}
+  two={...mid(),z:zoom,ox,oy,at:performance.now(),sx:mid().clientX,sy:mid().clientY,moved:false}}
+});
+stage.addEventListener("pointermove",e=>{
+ if(e.pointerType!=="touch"){if(e.pointerType==="mouse")$("dot").removeAttribute("hidden");const l=e.getCoalescedEvents?e.getCoalescedEvents():[];move(spot(l.length?l[l.length-1]:e));return}
+ if(!fingers.has(e.pointerId))return;fingers.set(e.pointerId,e);
+ if(two&&fingers.size===2){
+  const m=mid();if(Math.hypot(m.clientX-two.sx,m.clientY-two.sy)>10||Math.abs(m.d-two.d)>14)two.moved=true;
+  if(!two.moved)return;
+  if(pad&&!two.pinch&&Math.abs(m.d-two.d)<40){scroll(two.clientY-m.clientY);two.clientX=m.clientX;two.clientY=m.clientY;return}
+  if(!two.pinch){two.pinch=true;Object.assign(two,m,{z:zoom,ox,oy})}
+  const r=stage.getBoundingClientRect(),z=Math.min(6,Math.max(1,two.z*m.d/two.d)),k=z/two.z;
+  zoom=z;ox=m.clientX-r.left-(two.clientX-r.left-two.ox)*k;oy=m.clientY-r.top-(two.clientY-r.top-two.oy)*k;place();return}
+ if(!one||one.id!==e.pointerId)return;
+ const far=Math.hypot(e.clientX-one.x,e.clientY-one.y)>9;
+ if(pad){
+  if(!one.what&&far){one.what=one.again?"drag":"move";if(one.again)press("left",cur)}
+  if(one.what){const s=base*zoom,dx=e.clientX-one.lx,dy=e.clientY-one.ly,v=1+Math.min(1.6,Math.hypot(dx,dy)/14);
+   move({x:clamp(cur.x+dx*v/(cv.width*s)),y:clamp(cur.y+dy*v/(cv.height*s))});if(zoom>1)follow()}
+ }else{
+  if(!one.what&&far){clearTimeout(one.timer);one.what="scroll";move(one.from,true)}
+  if(one.what==="hold"&&far){one.what="drag";ring(null,false);press("left",one.from)}
+  if(one.what==="drag")move(spot(e));
+  if(one.what==="scroll")scroll(one.ly-e.clientY)}
+ one.lx=e.clientX;one.ly=e.clientY;
+});
+function lift(e,cancelled){
+ if(e.pointerType!=="touch"){release(spot(e));return}
+ fingers.delete(e.pointerId);
+ if(two){if(pad&&!cancelled&&!two.moved&&performance.now()-two.at<350&&!two.done){two.done=true;click(cur,"right")}if(!fingers.size)two=null;return}
+ if(!one||one.id!==e.pointerId)return;
+ const o=one;one=null;clearTimeout(o.timer);ring(null,false);
+ if(o.what==="drag")release(pad?cur:spot(e));
+ else if(cancelled)return;
+ else if(o.what==="hold")click(o.from,"right");
+ else if(!o.what){if(!pad)click(o.from);else if(performance.now()-o.at<300){click(cur);lastTap=performance.now()}}
+}
+stage.addEventListener("pointerup",e=>lift(e,false));stage.addEventListener("pointercancel",e=>lift(e,true));
+stage.addEventListener("contextmenu",e=>e.preventDefault());
+stage.addEventListener("wheel",e=>{e.preventDefault();cur=spot(e);scroll(e.deltaY)},{passive:false});
+for(const t of["touchstart","touchmove","gesturestart"])stage.addEventListener(t,e=>e.preventDefault(),{passive:false});
+
+// ---- つないだキーボード
+const CODES={Space:"spc",Enter:"ret",Tab:"tab",Escape:"esc",Backspace:"backspace",Delete:"delete",Home:"home",End:"end",PageUp:"pgup",PageDown:"pgdn",
+ ArrowLeft:"left",ArrowRight:"right",ArrowUp:"up",ArrowDown:"down",ShiftLeft:"shift",ShiftRight:"shift_r",ControlLeft:"ctrl",ControlRight:"ctrl_r",AltLeft:"alt",AltRight:"alt_r",
+ MetaLeft:"meta_l",MetaRight:"meta_r",Minus:"minus",Equal:"equal",BracketLeft:"bracket_left",BracketRight:"bracket_right",Backslash:"backslash",Semicolon:"semicolon",Quote:"apostrophe",
+ Backquote:"grave_accent",Comma:"comma",Period:"dot",Slash:"slash",IntlBackslash:"less",IntlRo:"ro",IntlYen:"yen",Lang1:"lang1",Lang2:"lang2",
+ NumpadAdd:"kp_add",NumpadSubtract:"kp_subtract",NumpadMultiply:"kp_multiply",NumpadDivide:"kp_divide",NumpadDecimal:"kp_decimal",NumpadEnter:"kp_enter"};
+function qcode(c){return CODES[c]||(/^Key[A-Z]$/.test(c)?c[3].toLowerCase():/^Digit\d$/.test(c)?c[5]:/^F([1-9]|1[0-2])$/.test(c)?c.toLowerCase():/^Numpad\d$/.test(c)?"kp_"+c[6]:"")}
+const MODKEY=/^(shift|ctrl|alt|meta)/;
+const inPanel=e=>e.target.closest&&e.target.closest(".panel");
+let down=new Set();
+addEventListener("keydown",e=>{
+ if(inPanel(e))return;
+ // 画面のキーボードと iPad の日本語入力は、押したキーがわからないので input の方で受ける
+ const k=qcode(e.code);if(!k||e.isComposing||e.keyCode===229)return;
+ e.preventDefault();if(e.repeat)return;
+ const hadMods=!MODKEY.test(k)&&held().length;
+ if(hadMods){tap(k);return}
+ // ⌘ を押している間は、離した知らせが来ないことがある。すぐ離す
+ if(e.metaKey&&!MODKEY.test(k)){tx({t:"k",k,d:true});tx({t:"k",k,d:false});return}
+ down.add(k);tx({t:"k",k,d:true})});
+addEventListener("keyup",e=>{const k=qcode(e.code);if(k&&down.delete(k)){tx({t:"k",k,d:false});e.preventDefault()}});
+function letGo(){down.clear();pressed=null;fingers.clear();one=two=null;ring(null,false);tx({t:"up"})}
+addEventListener("blur",letGo);document.addEventListener("visibilitychange",()=>{if(document.hidden)letGo();else if(!ws)connect()});
+
+// ---- 画面のキーボード。いつも1文字入れておいて、消されたら Backspace
+const PAD="\u200b";let composing=false;
+function resetType(){type.value=PAD;type.setSelectionRange(1,1)}
+function sendText(s){
+ if(!s)return;
+ if(held().length&&/^[ -~]$/.test(s)){const m={" ":"spc","-":"minus","=":"equal",",":"comma",".":"dot","/":"slash",";":"semicolon","'":"apostrophe","[":"bracket_left","]":"bracket_right","\\":"backslash","`":"grave_accent"}[s]||(/[a-z0-9]/i.test(s)?s.toLowerCase():"");if(m){tap(m);return}}
+ tx({t:"text",s});spent()}
+type.addEventListener("compositionstart",()=>composing=true);
+type.addEventListener("compositionend",()=>{composing=false;sendText(type.value.replaceAll(PAD,""));resetType()});
+type.addEventListener("input",e=>{if(composing||e.isComposing)return;
+ const v=type.value;if(!v.includes(PAD)&&!v)tap("backspace");
+ else{const s=v.replaceAll(PAD,"");if(s==="\n")tap("ret");else sendText(s)}resetType()});
+type.addEventListener("focus",()=>{$("kbd").className="on";resetType()});type.addEventListener("blur",()=>{$("kbd").className="";composing=false});
+
+// ---- 下のボタンとパネル
+const panels=["textPanel","macPanel","helpPanel"];
+function closePanels(){let was=false;for(const p of panels){was||=!$(p).hidden;$(p).hidden=true}if(was&&document.activeElement!==type)document.activeElement.blur()}
+function show(p){closePanels();$(p).hidden=false;macText()}
+function macText(){$("macState").textContent=mac?"macOS の中の補助とつながってる":"日本語とコピペには、macOS の中の補助が必要。「? → macOS の中の補助を入れる」で入る"}
+for(const b of document.querySelectorAll("#bar button"))b.addEventListener("pointerdown",e=>{if(b.id!=="kbd"&&document.activeElement===type)b.keep=true});
+for(const b of document.querySelectorAll("#bar button"))b.addEventListener("click",()=>{if(b.keep){b.keep=false;type.focus()}});
+$("bar").addEventListener("mousedown",e=>e.preventDefault());
+$("kbd").onclick=()=>{if(document.activeElement===type)type.blur();else type.focus()};
+$("mode").onclick=()=>setMode(!pad);$("right").onclick=()=>setRight(!nextRight);
+for(const b of document.querySelectorAll("[data-mod]"))b.addEventListener("click",()=>{const m=b.dataset.mod;mods[m]=(mods[m]+1)%3;paintMods()});
+for(const b of document.querySelectorAll("[data-key]"))b.addEventListener("click",()=>tap(b.dataset.key,b.dataset.with?[b.dataset.with]:[]));
+$("fit").onclick=()=>{zoom=1;place()};$("help").onclick=()=>show("helpPanel");$("text").onclick=()=>show("textPanel");
+for(const b of document.querySelectorAll("[data-close]"))b.onclick=closePanels;
+$("send").onclick=()=>{const s=$("box").value;if(s){closePanels();tx({t:"text",s})}};
+$("copy").onclick=()=>tx({t:"copy"});
+$("take").onclick=()=>{const b=$("box");b.focus();b.setSelectionRange(0,b.value.length);toast(document.execCommand("copy")?"iPad にコピーした":"コピーできなかった。長押しでコピーして")};
+$("openMac").onclick=()=>{tx({t:"macline"});show("macPanel")};
+$("term").onclick=()=>{tx({t:"terminal"});toast("5秒くらいかかる")};$("install").onclick=()=>tx({t:"macinstall"});
+setMode(pad);note();layout();connect();
+</script></body></html>

@@ -19,6 +19,7 @@ param(
 $ErrorActionPreference = "Stop"
 $FastRoot = $PSScriptRoot
 . (Join-Path $FastRoot "macos27.ps1")
+. (Join-Path $FastRoot "ipad.ps1")      # iPad から操作するアプリ
 
 $FastQemu   = Join-Path $HomeDir "fast-qemu"
 $FastMode   = $true
@@ -283,10 +284,13 @@ function Invoke-Fast {
     Test-Fast
     Select-Engine
     if ($Do -eq "test") { Say "確認は全部OK"; return }
+    $first = $false
     if (-not $vm) {
         # ここまでの確認が全部通ってから、約25GBのダウンロードを始める
         $script:MemoryGB = if ($Memory) { [math]::Max($LeastGB, $Memory) } else { Get-AutoGB $pc.MemoryGB (Get-MemoryNow) $false }
+        Request-Ipad
         Invoke-Setup
+        $first = $true
         $vm = Get-Vm
         if (-not $vm) { Stop-Tool "VMができなかった。fast-log.txt を送って" }
     }
@@ -308,6 +312,8 @@ function Invoke-Fast {
     if ($pcGB -lt 11) { Say "このPCのメモリは ${pcGB}GB なので、足りない分はディスクを使う。macOS が時々止まったように見えることがある" }
     elseif (-not $Memory -and $want -lt 6144) { Say "空きが少ないので控えめにした。他のアプリを閉じてから起動すると、もっと渡せる" }
     Say "全画面の切り替えは Ctrl+Alt+Enter、Windowsのキー操作に戻すのは Ctrl+Alt+Win"
+    # 初めてのときは QR コードも出す。最初の設定から iPad でできる
+    Start-IpadWithMac $first
     $script:Command = "start"
     Invoke-Main
 }

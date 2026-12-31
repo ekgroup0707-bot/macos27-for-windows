@@ -176,3 +176,14 @@ f338e6722801f82ce0e823a51a569b0d1b343b3c7a5f4109ae7679c0c01beddd  rust-crates.ta
 7cf51b9b1323f66a3b767306e578ca81e99b58ed4c3dd4754b33ce61ffd5938f  rust-src-nightly-2026-11-03.tar.xz
 a63a21dc0106360d737789f7fdc874cc60e67fe1e731d61fb370664433986c18  zlib-1.3.1.tar.xz
 ```
+
+## ipad/macos27-ipad.exe
+
+このリポジトリの `ipad/` のソースから Go 1.27.5 でビルドした (GPL-2.0-or-later)。zip にもソースが `ipad/src/` に入っている。静的に入っている部品とライセンス文は `licenses/ipad/`。
+
+| 部品 | 版 | 入手元 | ライセンス |
+|---|---|---|---|
+| Go の標準ライブラリ | 1.27.5 | https://go.dev | BSD-3-Clause |
+| coder/websocket | 1.8.17 | https://github.com/coder/websocket | ISC |
+| rsc.io/qr | 0.2.0 | https://github.com/rsc/qr | BSD-3-Clause |
+| golang.org/x/sys | 0.51.0 | https://golang.org/x/sys | BSD-3-Clause |

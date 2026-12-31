@@ -39,11 +39,27 @@ Releases の zip の exe には署名が無いので、Windows の警告が出�
 | `Fast-macOS27.cmd start -Memory 8` | VMのメモリを手で決める (普段は自動) |
 | `Start-macOS27.cmd` | reims-vgpu のいつものエンジンで起動 |
 | `Report.cmd` | 動かないときの記録を集める |
+| `iPad-Remote.cmd` | iPad から macOS を見て操作する (下を見て)。`iPad-Remote.cmd off` で止める |
 | `iPad-On.cmd` / `iPad-Off.cmd` | VMの画面を2つにする / 1つに戻す。2つ目の窓は [spacedesk](https://www.spacedesk.net/) などで iPad に置ける (実機では未確認) |
 
 全画面の切り替えは `Ctrl+Alt+Enter`、Windows のキー操作に戻すのは `Ctrl+Alt+Win`。
 
 `fast-log.txt` と `macos27-report-*.txt` にはPCの情報が入る。Issue に貼る前に中を見て、ユーザー名などを消して。
+
+## iPad から操作する
+
+iPad のブラウザに macOS の画面を出して、指、Apple Pencil、マウス、キーボードで操作する。macOS の中には何も入れなくても動くので、最初の設定から iPad でできる。実機ではまだ確認していない。
+
+1. 初めて入れるときは `Fast-macOS27.cmd` が聞くので `y` にする。もう macOS を入れてあるなら `iPad-Remote.cmd` を開く
+2. ファイアウォールの許可を求められたら許可する (同じネットワークの中からだけ)
+3. PC のブラウザに出る QR コードを、同じ Wi-Fi の iPad のカメラで読み取って、Safari で開く
+4. Safari の共有ボタンから「ホーム画面に追加」。次からはアイコンで開けて、全画面になる
+
+次からは `Fast-macOS27.cmd` で macOS を起動すると一緒に動く。
+
+- 日本語をそのまま入れるのとコピペだけは、macOS の中に小さい補助が要る。iPad の「?」→「macOS の中の補助を入れる」で入る
+- 音は iPad に来ない。画面は最大で1秒に20回の更新なので、動画やゲームには向かない
+- 通信は暗号化していない。家の Wi-Fi だけで使って。QR コードのリンクを知っている人は macOS を操作できる。漏れたら PC のページの「リンクを作り直す」
 
 ## 速さ
 
@@ -75,6 +91,7 @@ macOS、Mac、iPad、Sidecar、AirDrop は Apple Inc. の商標。このプロ�
 
 | フォルダ | 中身 |
 |---|---|
+| `ipad/` | iPad から操作するアプリのソース (Go)。`build.sh` でビルドする |
 | `app/` | 起動ツール。Releases の zip はこれに、ビルドした部品を足したもの |
 | `patches/` | QEMU と Rootstock への変更 |
 | `build/` | ビルドの設定と、部品の試験に使ったもの。[手順](build/README.md) |
@@ -86,6 +103,9 @@ macOS、Mac、iPad、Sidecar、AirDrop は Apple Inc. の商標。このプロ�
 pwsh tests/launcher.ps1
 pwsh tests/fast.ps1
 pwsh tests/ipad.ps1 "$PWD/app/displays.ps1"
+pwsh tests/ipad-remote.ps1
+(cd ipad && go test ./...)
+node tests/ipad-e2e.js   # 本物の QEMU と Chrome を使う。puppeteer-core が要る
 ```
 
 ## 消し方
