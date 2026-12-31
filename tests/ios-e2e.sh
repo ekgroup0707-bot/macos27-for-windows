@@ -26,6 +26,7 @@ def go(n):
     if n.get('nodeType') in ('Test Case','Failure Message'): print(n['nodeType'],'|',n.get('result',''),'|',n['name'][:1800])
     for c in n.get('children',[]): go(c)
 for n in json.load(sys.stdin)['testNodes']: go(n)"
+echo "---- 届くまでの時間"; cat $D/times || :
 echo "---- PC 側の記録"; cat $D/state/ipad.log
 for f in $D/*.png; do    # 記録だけで画面を見られるように、小さくして文字で出す
   [ -e "$f" ] || continue
